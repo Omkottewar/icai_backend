@@ -6,12 +6,14 @@ import { sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { storage } from "./storage.js";
 import { ApiError } from "./apiError.js";
+import { cleanSpeakerEmail } from "./eventSpeakerAccess.js";
 
 export type ExtraSpeaker = {
   name: string;
   bio: string | null;
   photo_id: string | null;
   photo_url?: string | null;
+  email?: string | null;      // chat-access email (stored in event_speaker_emails)
 };
 
 const MAX_EXTRA = 9;
@@ -74,10 +76,11 @@ export function parseExtraSpeakers(input: unknown): ExtraSpeaker[] | undefined {
     const name = String(s?.name ?? "").trim();
     const bio = String(s?.bio ?? "").trim() || null;
     const photo = String(s?.photo_id ?? "").trim() || null;
-    if (!name && !bio && !photo) continue; // empty block — ignore
+    const email = cleanSpeakerEmail(s?.email);
+    if (!name && !bio && !photo && !email) continue; // empty block — ignore
     if (!name) throw new ApiError(400, "Each extra speaker needs a name");
     if (photo && !UUID.test(photo)) throw new ApiError(400, "Invalid speaker photo");
-    out.push({ name: name.slice(0, 200), bio: bio ? bio.slice(0, 4000) : null, photo_id: photo });
+    out.push({ name: name.slice(0, 200), bio: bio ? bio.slice(0, 4000) : null, photo_id: photo, email });
   }
   if (out.length > MAX_EXTRA) throw new ApiError(400, `At most ${MAX_EXTRA + 1} speakers per event`);
   return out;

@@ -124,6 +124,8 @@ adminRouter.use(["/vendors", "/expense-categories"], split(financeOrLeaders as M
 adminRouter.use("/budgets", treasurerOrLeaders as Mw);
 adminRouter.use(["/reports", "/exports"], financeOrLeaders as Mw);
 adminRouter.use("/treasurer-analytics", treasurerOrLeaders as Mw);
+// Reading room: branch leadership runs it; the treasurer handles refunds.
+adminRouter.use("/reading-room", treasurerOrLeaders as Mw);
 
 adminRouter.use("/events", eventsAdminRouter);
 // Nested speakers CRUD — mounted separately (not inside eventsAdminRouter)

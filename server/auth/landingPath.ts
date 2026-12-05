@@ -54,6 +54,8 @@ export async function getPostLoginPath(userId: string, isNew: boolean): Promise<
     for (const code of perms.codes) {
       if (ADMIN_LANDING_ROLES.has(code)) return "/admin";
     }
+    // Reading room gate staff go straight to the gate screen.
+    if (perms.codes.has("reading_room_guard")) return "/reading-room/gate";
   } catch {
     // If permission lookup fails, fall back to the member dashboard rather
     // than blocking sign-in. Worst case the user clicks one extra link.

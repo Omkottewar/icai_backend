@@ -13,13 +13,41 @@ import { Router } from "express";
 import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
 import {
-  readingRooms, readingRoomDeposits, readingRoomBookings,
-  users,
+  readingRooms, readingRoomDeposits, readingRoomBookings, readingRoomAttendance,
+  users, studentProfiles,
 } from "../../../schema/index.js";
 import type { AuthedRequest } from "../../middleware/requireUser.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
+import {
+  ensureReadingRoomExtras, loadReadingRoomSettings, saveReadingRoomSetting,
+  istParts, istCurrentMonth, istNextMonth, emailRefunded,
+} from "../../lib/readingRoom.js";
 
 export const readingRoomAdminRouter = Router();
+
+readingRoomAdminRouter.use(async (_req, _res, next) => {
+  try { await ensureReadingRoomExtras(); next(); } catch (e) { next(e); }
+});
+
+// ─── Settings ──────────────────────────────────────────────────────────────
+// live: page visible to students · open: new bookings allowed · deposit in ₹
+readingRoomAdminRouter.get("/settings", async (_req, res, next) => {
+  try { res.json(await loadReadingRoomSettings()); } catch (err) { handleApiError(err, res, next); }
+});
+
+readingRoomAdminRouter.put("/settings", async (req: AuthedRequest, res, next) => {
+  try {
+    const uid = req.user!.id;
+    if (req.body?.live !== undefined) await saveReadingRoomSetting("reading_room_live", req.body.live ? "1" : "0", uid);
+    if (req.body?.open !== undefined) await saveReadingRoomSetting("reading_room_open", req.body.open ? "1" : "0", uid);
+    if (req.body?.deposit_rupees !== undefined) {
+      const r = Number(req.body.deposit_rupees);
+      if (!(r >= 1 && r <= 100000)) throw new ApiError(400, "Deposit must be between ₹1 and ₹1,00,000");
+      await saveReadingRoomSetting("reading_room_deposit_paise", String(Math.round(r * 100)), uid);
+    }
+    res.json(await loadReadingRoomSettings());
+  } catch (err) { handleApiError(err, res, next); }
+});
 
 async function totalCapacity() {
   const [row] = await db
@@ -50,6 +78,7 @@ readingRoomAdminRouter.get("/deposits", async (req, res, next) => {
         rejection_reason:  readingRoomDeposits.rejection_reason,
         refunded_at:       readingRoomDeposits.refunded_at,
         refund_note:       readingRoomDeposits.refund_note,
+        payment_id:        readingRoomDeposits.payment_id,
         created_at:        readingRoomDeposits.created_at,
       })
       .from(readingRoomDeposits)
@@ -73,6 +102,9 @@ readingRoomAdminRouter.post("/deposits/:id/verify", async (req: AuthedRequest, r
       .limit(1);
     if (!row) throw new ApiError(404, "Deposit not found");
     if (row.status === "verified") return res.json({ deposit: row, already: true });
+    // Online deposits are verified by the payment itself. Manual approval
+    // is only for older UPI deposits that carry a UTR.
+    if (row.status === "pending_payment") throw new ApiError(400, "This deposit is waiting for an online payment — it verifies itself once paid");
 
     const [updated] = await db
       .update(readingRoomDeposits)
@@ -136,8 +168,8 @@ readingRoomAdminRouter.post("/deposits/:id/refund", async (req: AuthedRequest, r
       .where(eq(readingRoomDeposits.id, id))
       .returning();
 
-    // Cancel any future active bookings for this student.
-    const y = now.getFullYear(); const m = now.getMonth() + 1;
+    // Cancel any future active bookings for this student (India calendar).
+    const { year: y, month: m } = istCurrentMonth(now);
     await db
       .update(readingRoomBookings)
       .set({ cancelled_at: now })
@@ -147,6 +179,8 @@ readingRoomAdminRouter.post("/deposits/:id/refund", async (req: AuthedRequest, r
         sql`(${readingRoomBookings.year} > ${y} OR (${readingRoomBookings.year} = ${y} AND ${readingRoomBookings.month} > ${m}))`,
       ));
 
+    const [u] = await db.select({ name: users.name, email: users.email }).from(users).where(eq(users.id, dep.user_id)).limit(1);
+    if (u) void emailRefunded(u, dep.amount_paise, note);
     res.json({ deposit: updated });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -162,12 +196,15 @@ readingRoomAdminRouter.delete("/deposits/:id", async (req, res, next) => {
     if (!dep) throw new ApiError(404, "Deposit not found");
     // Cancel any future bookings the student holds so a follow-on re-book
     // doesn't inherit them (they can't be automatically re-attributed).
+    // Past months stay as history; only current and future passes go.
     const now = new Date();
+    const { year: y, month: m } = istCurrentMonth(now);
     await db.update(readingRoomBookings)
       .set({ cancelled_at: now })
       .where(and(
         eq(readingRoomBookings.user_id, dep.user_id),
         isNull(readingRoomBookings.cancelled_at),
+        sql`(${readingRoomBookings.year} * 12 + ${readingRoomBookings.month}) >= ${y * 12 + m}`,
       ));
     await db.delete(readingRoomDeposits).where(eq(readingRoomDeposits.id, id));
     res.json({ ok: true });
@@ -179,9 +216,9 @@ readingRoomAdminRouter.delete("/deposits/:id", async (req, res, next) => {
 // combined roster across all rooms.
 readingRoomAdminRouter.get("/roster", async (req, res, next) => {
   try {
-    const now = new Date();
-    const year  = Number.parseInt(trim(req.query.year)  || String(now.getFullYear()), 10);
-    const month = Number.parseInt(trim(req.query.month) || String(now.getMonth() + 1), 10);
+    const cur = istCurrentMonth();
+    const year  = Number.parseInt(trim(req.query.year)  || String(cur.year), 10);
+    const month = Number.parseInt(trim(req.query.month) || String(cur.month), 10);
     const roomId = trim(req.query.room_id);
     if (!Number.isFinite(year) || !Number.isFinite(month) || month < 1 || month > 12) {
       throw new ApiError(400, "year and month must be valid");
@@ -200,12 +237,19 @@ readingRoomAdminRouter.get("/roster", async (req, res, next) => {
         user_id:    readingRoomBookings.user_id,
         user_name:  users.name,
         user_email: users.email,
+        srn:        studentProfiles.srn,
         room_id:    readingRoomBookings.room_id,
         room_name:  readingRooms.name,
         created_at: readingRoomBookings.created_at,
+        // Days the gate marked this student present in that month.
+        days_present: sql<number>`(SELECT count(*)::int FROM reading_room_attendance a
+          WHERE a.user_id = ${readingRoomBookings.user_id}
+            AND EXTRACT(YEAR FROM a.visit_date) = ${readingRoomBookings.year}
+            AND EXTRACT(MONTH FROM a.visit_date) = ${readingRoomBookings.month})`,
       })
       .from(readingRoomBookings)
       .leftJoin(users, eq(users.id, readingRoomBookings.user_id))
+      .leftJoin(studentProfiles, eq(studentProfiles.user_id, readingRoomBookings.user_id))
       .leftJoin(readingRooms, eq(readingRooms.id, readingRoomBookings.room_id))
       .where(and(...conds))
       .orderBy(readingRooms.name, readingRoomBookings.created_at);
@@ -266,20 +310,21 @@ readingRoomAdminRouter.patch("/rooms/:id", async (req, res, next) => {
       // Don't allow shrinking below the count already booked for the
       // upcoming month — otherwise those students would silently lose
       // their seat.
-      const now = new Date();
-      const nxtY = now.getMonth() === 11 ? now.getFullYear() + 1 : now.getFullYear();
-      const nxtM = now.getMonth() === 11 ? 1 : now.getMonth() + 2;
-      const [{ n }] = await db
-        .select({ n: sql<number>`count(*)::int`.as("n") })
-        .from(readingRoomBookings)
-        .where(and(
-          eq(readingRoomBookings.room_id, id),
-          eq(readingRoomBookings.year, nxtY),
-          eq(readingRoomBookings.month, nxtM),
-          isNull(readingRoomBookings.cancelled_at),
-        ));
-      if (c < n) {
-        throw new ApiError(400, `Can't shrink capacity below ${n} — next month already has ${n} bookings for this room`);
+      // Neither this month nor next may already hold more passes than the
+      // new capacity — those students would silently lose their seat.
+      for (const mm of [istCurrentMonth(), istNextMonth()]) {
+        const [{ n }] = await db
+          .select({ n: sql<number>`count(*)::int`.as("n") })
+          .from(readingRoomBookings)
+          .where(and(
+            eq(readingRoomBookings.room_id, id),
+            eq(readingRoomBookings.year, mm.year),
+            eq(readingRoomBookings.month, mm.month),
+            isNull(readingRoomBookings.cancelled_at),
+          ));
+        if (c < n) {
+          throw new ApiError(400, `Can't reduce capacity below ${n} — ${n} students already hold passes for ${mm.month}/${mm.year} in this room`);
+        }
       }
       patch.capacity = c;
     }
@@ -315,11 +360,14 @@ readingRoomAdminRouter.get("/summary", async (_req, res, next) => {
       .select({ n: sql<number>`count(*)::int`.as("n") })
       .from(readingRooms)
       .where(eq(readingRooms.active, true));
-    const now = new Date();
-    const cur = { year: now.getFullYear(), month: now.getMonth() + 1 };
-    const nxt = cur.month === 12
-      ? { year: cur.year + 1, month: 1 }
-      : { year: cur.year, month: cur.month + 1 };
+    const cur = istCurrentMonth();
+    const nxt = istNextMonth();
+    const today = istParts().date;
+    const [inToday] = await db
+      .select({ n: sql<number>`count(*)::int`.as("n") })
+      .from(readingRoomAttendance)
+      .where(sql`${readingRoomAttendance.visit_date} = ${today}::date`);
+    const settings = await loadReadingRoomSettings();
 
     const [pending] = await db
       .select({ n: sql<number>`count(*)::int`.as("n") })
@@ -356,6 +404,28 @@ readingRoomAdminRouter.get("/summary", async (_req, res, next) => {
       verified_students: verified.n,
       current_month: { ...cur, booked: curBooked.n },
       next_month:    { ...nxt, booked: nxtBooked.n },
+      in_today: inToday.n,
+      settings,
     });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── GET /attendance?date=YYYY-MM-DD ───────────────────────────────────────
+// The gate log for one day (default today, India time).
+readingRoomAdminRouter.get("/attendance", async (req, res, next) => {
+  try {
+    const date = trim(req.query.date) || istParts().date;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new ApiError(400, "date must be YYYY-MM-DD");
+    const rows = (await db.execute(sql`
+      SELECT a.id, a.user_id, u.name, sp.srn, r.name AS room_name, a.entered_at,
+             a.without_pass, a.note, g.name AS marked_by_name
+      FROM reading_room_attendance a
+      JOIN users u ON u.id = a.user_id
+      LEFT JOIN student_profiles sp ON sp.user_id = a.user_id
+      LEFT JOIN reading_rooms r ON r.id = a.room_id
+      LEFT JOIN users g ON g.id = a.marked_by
+      WHERE a.visit_date = ${date}::date
+      ORDER BY a.entered_at DESC`)) as unknown as Array<Record<string, unknown>>;
+    res.json({ date, count: rows.length, rows });
   } catch (err) { handleApiError(err, res, next); }
 });

@@ -5,6 +5,7 @@ import {
   integer,
   boolean,
   timestamp,
+  date,
   index,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
@@ -66,6 +67,8 @@ export const readingRoomDeposits = pgTable(
     rejection_reason: text("rejection_reason"),
     refunded_at:      timestamp("refunded_at", { withTimezone: true }),
     refund_note:      text("refund_note"),
+    // Online deposit (SabPaisa) — the payments row that paid it (mig 0112).
+    payment_id:       uuid("payment_id"),
     created_at:       timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updated_at:       timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -98,5 +101,27 @@ export const readingRoomBookings = pgTable(
     index("reading_room_bookings_room_month_idx")
       .on(t.room_id, t.year, t.month)
       .where(sql`cancelled_at IS NULL`),
+  ],
+);
+
+// ─── Gate attendance (migration 0112) ──────────────────────────────────────
+// One row per student per day, marked by the gate guard. `without_pass`
+// records a guard override when the student had no booking that month.
+export const readingRoomAttendance = pgTable(
+  "reading_room_attendance",
+  {
+    id:           uuid("id").primaryKey().defaultRandom(),
+    user_id:      uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    booking_id:   uuid("booking_id").references(() => readingRoomBookings.id, { onDelete: "set null" }),
+    room_id:      uuid("room_id").references(() => readingRooms.id, { onDelete: "set null" }),
+    visit_date:   date("visit_date").notNull(),
+    entered_at:   timestamp("entered_at", { withTimezone: true }).notNull().defaultNow(),
+    marked_by:    uuid("marked_by").references(() => users.id, { onDelete: "set null" }),
+    without_pass: boolean("without_pass").notNull().default(false),
+    note:         text("note"),
+  },
+  (t) => [
+    uniqueIndex("reading_room_attendance_user_day_uq").on(t.user_id, t.visit_date),
+    index("reading_room_attendance_day_idx").on(t.visit_date, t.entered_at),
   ],
 );

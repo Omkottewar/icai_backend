@@ -14,7 +14,8 @@
 
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
-import { payments, events, eventRegistrations, jobPostings, userRoleAssignments, roles, users } from "../../../schema/index.js";
+import { payments, events, eventRegistrations, jobPostings, userRoleAssignments, roles, users, readingRoomDeposits } from "../../../schema/index.js";
+import { emailDepositPaid } from "../readingRoom.js";
 import { notifyAsync } from "../notify.js";
 import { dispatchJobAlerts } from "../jobAlerts.js";
 import { settleVenueBookingPaidOnline } from "../payAtVenue.js";
@@ -180,6 +181,26 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
       };
     }
 
+    if (payment.purpose === "room_booking" && payment.ref_type === "reading_room_deposit" && payment.ref_id) {
+      // Reading room deposit paid online → the deposit is verified; no
+      // admin check needed. Gateway txn id is kept as the reference.
+      await tx.update(readingRoomDeposits).set({
+        status:      "verified",
+        verified_at: new Date(),
+        verified_by: null,
+        utr:         payment.sabpaisa_txn_id ?? payment.client_txn_id ?? null,
+        payment_id:  payment.id,
+        amount_paise: payment.amount_paise,
+        rejection_reason: null,
+        updated_at:  new Date(),
+      }).where(eq(readingRoomDeposits.id, payment.ref_id));
+      await tx.update(payments).set({ status: "success", updated_at: new Date() }).where(eq(payments.id, payment.id));
+      return {
+        alreadyConfirmed: false, event: null, createdRows: [], waitlistedCount: 0, payerSummary: null,
+        readingRoomDepositFor: payment.payer_user_id, depositAmount: payment.amount_paise,
+      };
+    }
+
     if (payment.purpose !== "event_registration") {
       // Not an event — just flip to success and let whichever subsystem
       // owns that purpose handle its own fulfilment.
@@ -342,6 +363,14 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
       // eslint-disable-next-line no-console
       console.error("[confirm] sold-out notification dispatch failed:", err);
     });
+  }
+
+  // Reading room deposit confirmation email.
+  const rr = result as { readingRoomDepositFor?: string | null; depositAmount?: number };
+  if (!result.alreadyConfirmed && rr.readingRoomDepositFor) {
+    const [u] = await db.select({ name: users.name, email: users.email }).from(users)
+      .where(eq(users.id, rr.readingRoomDepositFor)).limit(1);
+    if (u) void emailDepositPaid(u, rr.depositAmount ?? 0);
   }
 
   // A "failed" online payment that later succeeds settles any seats the

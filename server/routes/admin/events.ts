@@ -2,6 +2,15 @@ import { Router } from "express";
 import { and, asc, desc, eq, ilike, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getEventOptions, setEventOptions, type EventOptions } from "../../lib/eventOptions.js";
 import { getExtraSpeakers, parseExtraSpeakers, setExtraSpeakers, type ExtraSpeaker } from "../../lib/eventSpeakers.js";
+import { cleanSpeakerEmail, getSpeakerAccess, getSpeakerEmails, syncSpeakerAccess } from "../../lib/eventSpeakerAccess.js";
+
+// Main speaker = slot 0, extra speakers = slots 1.. (see lib/eventSpeakerAccess.ts).
+function speakerSlots(mainName: string | null, mainEmail: string | null, extras: ExtraSpeaker[]) {
+  return [
+    { slot: 0, name: mainName ?? "", email: mainEmail },
+    ...extras.map((s, i) => ({ slot: i + 1, name: s.name, email: s.email ?? null })),
+  ];
+}
 import { alias } from "drizzle-orm/pg-core";
 import { db } from "../../../db/client.js";
 import { events, eventRegistrations, committees, branches, files, checklistInstances, checklistInstanceApprovals, eventOverrideLog, users, payments } from "../../../schema/index.js";
@@ -267,6 +276,12 @@ eventsAdminRouter.get("/:id", async (req, res, next) => {
     try { opts = await getEventOptions(row.event.id); } catch { /* table not ready */ }
     let extraSpeakers: ExtraSpeaker[] = [];
     try { extraSpeakers = await getExtraSpeakers(row.event.id); } catch { /* table not ready */ }
+    let speakerEmails = new Map<number, string>();
+    let speakerAccess: Awaited<ReturnType<typeof getSpeakerAccess>> = [];
+    try {
+      speakerEmails = await getSpeakerEmails(row.event.id);
+      speakerAccess = await getSpeakerAccess(row.event.id);
+    } catch { /* table not ready */ }
 
     res.json({
       ...row.event,
@@ -277,7 +292,11 @@ eventsAdminRouter.get("/:id", async (req, res, next) => {
       branch_name: row.branch_name,
       banner_url: row.banner_path ? storage().url(row.banner_path) : null,
       speaker_photo_url: row.speaker_photo_path ? storage().url(row.speaker_photo_path) : null,
-      extra_speakers: extraSpeakers,
+      extra_speakers: extraSpeakers.map((s, i) => ({ ...s, email: speakerEmails.get(i + 1) ?? null })),
+      speaker_email: speakerEmails.get(0) ?? null,
+      // Everyone with chat access — includes people added before speaker
+      // emails existed, so the form can keep them.
+      speaker_access: speakerAccess,
       registrations_total: regs,
     });
   } catch (err) { handleApiError(err, res, next); }
@@ -289,6 +308,7 @@ eventsAdminRouter.post("/", canManageEvents, async (req: AuthedRequest, res, nex
   try {
     const title = need(trim(req.body.title), "Title");
     const extraSpeakers = parseExtraSpeakers(req.body.extra_speakers) ?? [];
+    const mainSpeakerEmail = cleanSpeakerEmail(req.body.speaker_email);
     const committee_id = need(trim(req.body.committee_id), "Committee");
     const starts_at = parseDate(req.body.starts_at, "Start time");
     const ends_at = parseDate(req.body.ends_at, "End time");
@@ -360,7 +380,8 @@ eventsAdminRouter.post("/", canManageEvents, async (req: AuthedRequest, res, nex
 
     const created = await setEventOptions(row.id, optionsPatch(req.body));
     const extra_speakers = await setExtraSpeakers(row.id, extraSpeakers);
-    res.status(201).json({ ...row, allow_pay_at_venue: created.pay_at_venue, allow_non_members: created.allow_non_members, non_member_fee_paise: created.non_member_fee_paise, extra_speakers });
+    const speaker_access = await syncSpeakerAccess(row.id, speakerSlots(row.speaker_name, mainSpeakerEmail, extraSpeakers), req.user!.id);
+    res.status(201).json({ speaker_access, ...row, allow_pay_at_venue: created.pay_at_venue, allow_non_members: created.allow_non_members, non_member_fee_paise: created.non_member_fee_paise, extra_speakers });
   } catch (err) { handleApiError(err, res, next); }
 });
 
@@ -420,10 +441,16 @@ eventsAdminRouter.patch("/:id", canManageEvents, async (req, res, next) => {
     if (endsAt <= startsAt) throw new ApiError(400, "End time must be after start time");
 
     const extraSpeakers = parseExtraSpeakers(req.body.extra_speakers);
+    const mainSpeakerEmail = cleanSpeakerEmail(req.body.speaker_email);
     const [row] = await db.update(events).set(patch).where(eq(events.id, id)).returning();
     const o = await setEventOptions(id, optionsPatch(req.body));
     const extra_speakers = extraSpeakers ? await setExtraSpeakers(id, extraSpeakers) : await getExtraSpeakers(id);
-    res.json({ ...row, allow_pay_at_venue: o.pay_at_venue, allow_non_members: o.allow_non_members, non_member_fee_paise: o.non_member_fee_paise, extra_speakers });
+    // The event form always sends the full speaker list; other callers
+    // (status changes etc.) don't, and must not touch chat access.
+    const speaker_access = extraSpeakers
+      ? await syncSpeakerAccess(id, speakerSlots(row.speaker_name, mainSpeakerEmail, extraSpeakers), (req as AuthedRequest).user?.id ?? null)
+      : undefined;
+    res.json({ speaker_access, ...row, allow_pay_at_venue: o.pay_at_venue, allow_non_members: o.allow_non_members, non_member_fee_paise: o.non_member_fee_paise, extra_speakers });
   } catch (err) { handleApiError(err, res, next); }
 });
 
