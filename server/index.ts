@@ -41,6 +41,7 @@ import { startEscalationCron } from "./lib/escalations.js";
 import { startPragyaanIngestCron } from "./lib/pragyaan/scheduler.js";
 import { roomsRouter } from "./routes/rooms.js";
 import { readingRoomRouter } from "./routes/readingRoom.js";
+import { cabfContributionsRouter } from "./routes/cabfContributions.js";
 import { runNotificationHealthcheck } from "./lib/notifyHealthcheck.js";
 import { publicJobsRouter } from "./routes/jobs.js";
 import { jobAlertsRouter } from "./routes/jobAlerts.js";
@@ -153,6 +154,7 @@ app.use("/api/checklist-instances", checklistInstancesRouter);
 app.use("/api/branch", branchRouter);
 app.use("/api/rooms", roomsRouter);
 app.use("/api/reading-room", readingRoomRouter);
+app.use("/api/cabf-contributions", cabfContributionsRouter);
 app.use("/api/forum", forumRouter);
 // Site content slots (text/images on every public page) change rarely —
 // the longer SWR window gives near-instant edge hits while admin edits

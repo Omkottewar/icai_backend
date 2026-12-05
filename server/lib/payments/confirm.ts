@@ -16,6 +16,7 @@ import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
 import { payments, events, eventRegistrations, jobPostings, userRoleAssignments, roles, users, readingRoomDeposits } from "../../../schema/index.js";
 import { emailDepositPaid } from "../readingRoom.js";
+import { sendEmail } from "../email.js";
 import { notifyAsync } from "../notify.js";
 import { dispatchJobAlerts } from "../jobAlerts.js";
 import { settleVenueBookingPaidOnline } from "../payAtVenue.js";
@@ -201,6 +202,18 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
       };
     }
 
+    if (payment.purpose === "cabf_donation" && payment.ref_type === "cabf_contribution" && payment.ref_id) {
+      // CABF contribution paid online → mark it paid; it shows on the
+      // public contributors list if the contributor agreed.
+      await tx.execute(sql`UPDATE cabf_contributions SET status = 'paid', paid_at = now() WHERE id = ${payment.ref_id}::uuid`);
+      await tx.update(payments).set({ status: "success", updated_at: new Date() }).where(eq(payments.id, payment.id));
+      const meta = (payment.metadata ?? {}) as { payer_name?: string; payer_email?: string };
+      return {
+        alreadyConfirmed: false, event: null, createdRows: [], waitlistedCount: 0, payerSummary: null,
+        cabfThanks: meta.payer_email ? { name: meta.payer_name ?? "", email: meta.payer_email, amount: payment.amount_paise, ref: payment.sabpaisa_txn_id ?? payment.client_txn_id ?? payment.id } : null,
+      };
+    }
+
     if (payment.purpose !== "event_registration") {
       // Not an event — just flip to success and let whichever subsystem
       // owns that purpose handle its own fulfilment.
@@ -363,6 +376,18 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
       // eslint-disable-next-line no-console
       console.error("[confirm] sold-out notification dispatch failed:", err);
     });
+  }
+
+  // CABF thank-you email.
+  const cabf = (result as { cabfThanks?: { name: string; email: string; amount: number; ref: string } | null }).cabfThanks;
+  if (!result.alreadyConfirmed && cabf) {
+    const amt = `₹${paiseToRupees(cabf.amount)}`;
+    void sendEmail({
+      to: cabf.email,
+      subject: "Thank you for your contribution to the CA Benevolent Fund",
+      body: `Dear ${cabf.name || "Member"},\n\nThank you for contributing ${amt} to the CA Benevolent Fund through ICAI Nagpur Branch.\nPayment reference: ${cabf.ref}\n\nICAI Nagpur Branch`,
+      html: `<p>Dear ${(cabf.name || "Member").replace(/[<>&]/g, "")},</p><p>Thank you for contributing <strong>${amt}</strong> to the CA Benevolent Fund through ICAI Nagpur Branch.</p><p>Payment reference: ${cabf.ref}</p><p>ICAI Nagpur Branch</p>`,
+    }).catch(() => { /* never block the payment */ });
   }
 
   // Reading room deposit confirmation email.

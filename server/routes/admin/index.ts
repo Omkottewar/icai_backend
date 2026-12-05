@@ -44,6 +44,7 @@ import { readingRoomAdminRouter } from "./readingRoom.js";
 import { insightsAdminRouter } from "./insights.js";
 import { auditAdminRouter } from "./audit.js";
 import { cabfAdminRouter } from "./cabf.js";
+import { cabfContributionsAdminRouter } from "../cabfContributions.js";
 import { paymentsAdminRouter } from "./payments.js";
 import { icaiDirectoryAdminRouter } from "./icaiDirectory.js";
 import {
@@ -175,6 +176,8 @@ adminRouter.use("/bookings", bookingsAdminRouter);
 adminRouter.use("/reading-room", readingRoomAdminRouter);
 adminRouter.use("/insights", insightsAdminRouter);
 adminRouter.use("/cabf", cabfAdminRouter);
+// CABF contributions: treasurer manages; branch leaders can view and moderate.
+adminRouter.use("/cabf-contributions", treasurerOrLeaders as Mw, cabfContributionsAdminRouter);
 adminRouter.use("/payments", paymentsAdminRouter);
 adminRouter.use("/icai-directory", icaiDirectoryAdminRouter);
 adminRouter.use("/student-suggestions", studentSuggestionsAdminRouter);
