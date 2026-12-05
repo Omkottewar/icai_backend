@@ -1,6 +1,6 @@
 ﻿import crypto from "node:crypto";
 import { Router } from "express";
-import { and, eq, gte, isNull, or } from "drizzle-orm";
+import { and, eq, gte, isNull, or, sql } from "drizzle-orm";
 import {
   Auth0Error,
   buildAuthorizeUrl,
@@ -26,6 +26,7 @@ import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
 import { loginLimiter, signupLimiter, forgotPasswordLimiter } from "../middleware/rateLimit.js";
 import { validatePassword } from "../auth/password.js";
+import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
 import { db } from "../../db/client.js";
 import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles } from "../../schema/index.js";
 
@@ -82,10 +83,10 @@ function redirectWithError(res: any, path: string, message: string) {
 // admin promotes their `users.status` to 'active'. Kept here so /signup,
 // /login, and /callback all say the exact same thing.
 const PENDING_APPROVAL_MESSAGE =
-  "Your account has been created and your email is verified, but it is still " +
-  "awaiting branch-admin approval. Please contact the ICAI Nagpur Branch " +
-  "office (nagpur@icai.org) with your Membership Number so the admin can " +
-  "verify your details and activate your account.";
+  "Your student account has been created and is waiting for approval by the " +
+  "ICAI Nagpur Branch. You'll be able to sign in once it is approved. " +
+  "For help, contact the branch office (nagpur@icai.org) with your Student " +
+  "Registration Number."; 
 
 // â”€â”€â”€ POST /api/auth/login â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Embedded login: the form on /login posts here. No browser redirect to
@@ -214,7 +215,7 @@ authRouter.get("/check-mrn", async (req, res, next) => {
         firm_name: icaiMemberMaster.firm_name,
       })
       .from(icaiMemberMaster)
-      .where(eq(icaiMemberMaster.mrn, mrn))
+      .where(sql`ltrim(${icaiMemberMaster.mrn}, '0') = ${cleanMrn(mrn)}`)
       .limit(1);
 
     return res.json({
@@ -260,14 +261,16 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
     if (parsedRole === "member") {
       signupMrn = (typeof req.body?.mrn === "string" ? req.body.mrn.trim() : "") || null;
 
-      if (signupMrn) {
-        const [exists] = await db
-          .select({ mrn: icaiMemberMaster.mrn })
-          .from(icaiMemberMaster)
-          .where(eq(icaiMemberMaster.mrn, signupMrn))
-          .limit(1);
-        signupMrnInDirectory = Boolean(exists);
+      // Membership number is always required for members. A number that
+      // isn't in the ICAI member list does NOT stop the sign-up — admins
+      // are alerted instead (unless hard gating is switched on below).
+      if (!signupMrn || !cleanMrn(signupMrn)) {
+        return res.status(400).json({
+          error: "mrn_required",
+          message: "Please enter your Membership Number (MRN).",
+        });
       }
+      signupMrnInDirectory = await mrnInDirectory(signupMrn);
 
       const [flag] = await db
         .select()
@@ -355,6 +358,16 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
       await db.update(users)
         .set({ signup_mrn: signupMrn, signup_mrn_in_directory: signupMrnInDirectory })
         .where(eq(users.id, result.user.id));
+    }
+
+    // Tell the admins (in the background — never blocks the sign-up).
+    if ((result as { created?: boolean }).created) {
+      if (parsedRole === "member" && signupMrn && signupMrnInDirectory === false) {
+        alertUnlistedMember(result.user, signupMrn, "Sign-up form (email)");
+      }
+      if (result.user.status === "pending_approval") {
+        alertStudentAwaitingApproval(result.user, "Sign-up form (email)");
+      }
     }
 
     // Rows are in place. Only mint a session if the email is verified â€”
@@ -480,6 +493,12 @@ authRouter.get("/callback", async (req, res, next) => {
     }
 
     const { user, isNew } = result;
+
+    // Social sign-up of a student → let the admins know it's waiting.
+    // (Members give their MRN on the onboarding form; checked there.)
+    if ((result as { created?: boolean }).created && user.status === "pending_approval") {
+      alertStudentAwaitingApproval(user, "Google / social sign-in");
+    }
 
     // Self-signups (incl. social) are gated until the branch admin approves.
     // Bounce back to /login with the message — same UX as the embedded flow.

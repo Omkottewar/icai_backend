@@ -10,6 +10,7 @@ import {
 } from "../../schema/index.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
+import { alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
 
 export const onboardingRouter = Router();
 
@@ -48,11 +49,26 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
 
     const { name, phone } = validateCommon(req.body);
 
+    // Members: check the MRN against the ICAI member list. Covers Google
+    // sign-ups, which give their MRN here rather than on the sign-up form.
+    // A number not in the list never blocks — admins are alerted once per number.
+    let mrnCheck: { mrn: string; inDirectory: boolean; alert: boolean } | null = null;
+    if (role === "member") {
+      const mrn = trim(req.body.mrn);
+      if (!mrn || !cleanMrn(mrn)) throw new ApiError(400, "Membership Registration Number (MRN) is required");
+      const inDirectory = await mrnInDirectory(mrn);
+      const [prev] = await db.select({ signup_mrn: users.signup_mrn }).from(users).where(eq(users.id, user.id)).limit(1);
+      const changed = cleanMrn(prev?.signup_mrn) !== cleanMrn(mrn);
+      mrnCheck = { mrn, inDirectory, alert: !inDirectory && changed };
+    }
+
     await db.transaction(async (tx) => {
       await tx.update(users).set({ name, phone, updated_at: new Date() }).where(eq(users.id, user.id));
 
       if (role === "member") {
         const mrn          = need(trim(req.body.mrn), "Membership Registration Number (MRN)");
+        await tx.update(users).set({ signup_mrn: mrn, signup_mrn_in_directory: mrnCheck!.inDirectory })
+          .where(eq(users.id, user.id));
         const isFca        = req.body.is_fca === true;
         const isPractising = req.body.is_practising === true;
         const gender       = ["male", "female", "other", "unspecified"].includes(req.body.gender)
@@ -147,6 +163,10 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
         throw new ApiError(400, `Role '${role}' cannot self-onboard`);
       }
     });
+
+    if (mrnCheck?.alert) {
+      alertUnlistedMember({ id: user.id, name, email: user.email, phone }, mrnCheck.mrn, "Onboarding form (after Google / social sign-in)");
+    }
 
     res.json({ ok: true, redirect: user.primary_role === "employer" ? "/employer" : "/dashboard" });
   } catch (err) {

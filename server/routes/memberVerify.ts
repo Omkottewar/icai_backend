@@ -23,6 +23,7 @@ import { and, eq, gte, isNull, sql } from "drizzle-orm";
 import rateLimit from "express-rate-limit";
 import { db } from "../../db/client.js";
 import { users, memberProfiles, icaiMemberMaster, memberOtps, oauthLinks, eventRegistrations, payments } from "../../schema/index.js";
+import { alertUnlistedMember } from "../lib/signupAlerts.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sendEmail } from "../lib/email.js";
@@ -268,6 +269,8 @@ memberVerifyRouter.post("/verify", lookupLimiter, async (req: AuthedRequest, res
     } else {
       const p = otp.pending as { name?: string; email?: string; phone?: string };
       user = await ensureMemberUser(otp.mrn, { name: p.name || "Member", email: p.email || otp.email, phone: p.phone }, otp.purpose === "directory");
+      // MRN typed by hand and not in the ICAI member list → tell the admins.
+      if (otp.purpose === "new") alertUnlistedMember(user, otp.mrn, "Event registration (membership number check)");
     }
 
     const [mp] = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles).where(eq(memberProfiles.user_id, user.id)).limit(1);

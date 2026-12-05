@@ -106,9 +106,11 @@ export async function findOrCreateUserFromAuth0(
         name: profile.name ?? profile.email,
         email: profile.email,
         primary_role: role,
-        // Self-signups are active straight away (no branch-admin approval).
+        // Members and employers are active straight away (members' MRN is
+        // checked and admins are alerted — see lib/signupAlerts.ts).
+        // Students wait for a branch admin to approve them.
         // Email signups still have to verify their email with Auth0 first.
-        status: "active",
+        status: role === "student" ? "pending_approval" : "active",
         last_login_at: new Date(),
       })
       .returning();
@@ -120,7 +122,7 @@ export async function findOrCreateUserFromAuth0(
       last_synced_at: new Date(),
     });
 
-    return { user: created, isNew: true };
+    return { user: created, isNew: true, created: true };
   } catch (e) {
     // Race: another request inserted the same email between our check and
     // our insert. Re-fetch and treat as a returning user.
