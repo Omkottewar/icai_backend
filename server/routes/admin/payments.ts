@@ -226,13 +226,13 @@ paymentsAdminRouter.post("/:id/approve", async (req: AuthedRequest, res, next) =
 
       // Recover the group booking from payment.metadata. Booker is always
       // seat 1; additional attendees are the ids stashed at /register time.
-      const metadata = (payment.metadata ?? {}) as { attendee_user_ids?: string[]; seat_count?: number };
+      const metadata = (payment.metadata ?? {}) as { attendee_user_ids?: string[]; seat_count?: number; booker_attends?: boolean };
       const attendeeIds = Array.isArray(metadata.attendee_user_ids) ? metadata.attendee_user_ids : [];
       const bookerId = payment.payer_user_id!;
-      // Seat holders: booker first (booked_by = null), then each attendee
-      // (booked_by = booker so dashboard can show attribution).
+      // Seat holders: booker first (booked_by = null) unless they booked
+      // only for others, then each attendee (booked_by = booker).
       const seatHolders: Array<{ user_id: string; booked_by: string | null }> = [
-        { user_id: bookerId, booked_by: null },
+        ...(metadata.booker_attends === false ? [] : [{ user_id: bookerId, booked_by: null }]),
         ...attendeeIds.map((uid) => ({ user_id: uid, booked_by: bookerId })),
       ];
 

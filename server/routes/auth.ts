@@ -227,6 +227,24 @@ authRouter.get("/check-mrn", async (req, res, next) => {
   } catch (err) { next(err); }
 });
 
+// Creates member_profiles from users.signup_mrn when the member has none.
+// Skips silently if that MRN already belongs to another account (the admin
+// sorts that out — the member can still link it from the booking form).
+async function ensureMemberProfileFromSignup(userId: string): Promise<{ mrn: string } | null> {
+  const [u] = await db.select({ signup_mrn: users.signup_mrn }).from(users).where(eq(users.id, userId)).limit(1);
+  const mrn = (u?.signup_mrn ?? "").replace(/\D/g, "");
+  if (mrn.length < 4) return null;
+  const [taken] = await db.select({ user_id: memberProfiles.user_id }).from(memberProfiles)
+    .where(sql`ltrim(${memberProfiles.mrn}, '0') = ltrim(${mrn}, '0')`).limit(1);
+  if (taken) return taken.user_id === userId ? { mrn } : null;
+  try {
+    await db.insert(memberProfiles).values({ user_id: userId, mrn }).onConflictDoNothing();
+  } catch { return null; }
+  const [mp] = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles)
+    .where(and(eq(memberProfiles.user_id, userId), isNull(memberProfiles.deleted_at))).limit(1);
+  return mp ?? null;
+}
+
 // ─── POST /api/auth/signup ──────────────────────────────────────────────────
 // Embedded signup. Creates the user in Auth0, then auto-logs them in so we
 // can mint our own session cookie and create the local users row in one shot.
@@ -358,6 +376,8 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
       await db.update(users)
         .set({ signup_mrn: signupMrn, signup_mrn_in_directory: signupMrnInDirectory })
         .where(eq(users.id, result.user.id));
+      // Link the MRN to the account now, so the member isn't asked again.
+      await ensureMemberProfileFromSignup(result.user.id);
     }
 
     // Tell the admins (in the background — never blocks the sign-up).
@@ -548,8 +568,14 @@ authRouter.get("/me", requireUser, async (req: AuthedRequest, res, next) => {
         ),
       );
 
-    const [mp] = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles)
+    let [mp]: Array<{ mrn: string } | undefined> = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles)
       .where(and(eq(memberProfiles.user_id, id), isNull(memberProfiles.deleted_at))).limit(1);
+    // Members who gave their MRN on the sign-up form but never reached the
+    // profile form had no member profile, so booking asked for the MRN
+    // again. Create it from the sign-up MRN (once).
+    if (!mp && primary_role === "member") {
+      mp = await ensureMemberProfileFromSignup(id) ?? undefined;
+    }
 
     res.json({
       id, name, email, phone, primary_role, locale, avatar_id, branch_id,

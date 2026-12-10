@@ -41,7 +41,10 @@ export async function bookPayAtVenue(failedPaymentId: string): Promise<{ payment
   const meta = (failed.metadata ?? {}) as Record<string, any>;
   const bookerId = failed.payer_user_id!;
   const attendeeIds: string[] = Array.isArray(meta.attendee_user_ids) ? meta.attendee_user_ids : [];
-  const holders = [{ user_id: bookerId, booked_by: null as string | null }, ...attendeeIds.map((u) => ({ user_id: u, booked_by: bookerId }))];
+  const holders = [
+    ...(meta.booker_attends === false ? [] : [{ user_id: bookerId, booked_by: null as string | null }]),
+    ...attendeeIds.map((u) => ({ user_id: u, booked_by: bookerId as string | null })),
+  ];
 
   const result = await db.transaction(async (tx) => {
     // Lock the event so concurrent bookings can't oversell.

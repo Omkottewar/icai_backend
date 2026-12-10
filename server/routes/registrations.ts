@@ -153,6 +153,9 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
     const user = req.user!;
     const slug = need(trim(req.params.slug), "Event slug");
     const phone = trim(req.body?.phone);
+    // include_self=false → booking only for other people (the booker pays
+    // but doesn't attend). Guests (MRN flow) always book their own seat.
+    const includeSelf = req.isGuest || req.body?.include_self !== false;
 
     // Group booking (paid events only): booker picks 1-N portal users as
     // additional attendees. All seats charged on one payment. On admin
@@ -200,7 +203,7 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
         isNull(eventRegistrations.deleted_at),
       ))
       .limit(1);
-    if (existing) throw new ApiError(409, "You are already registered for this event");
+    if (existing && includeSelf) throw new ApiError(409, "You are already registered for this event");
 
     // Validate attendees when the booker is buying group seats. Every
     // attendee must (a) exist and not be soft-deleted, and (b) not already
@@ -253,12 +256,15 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
       attendeeUsers = rows;
     }
 
-    const totalSeats = 1 + attendeeUsers.length;
+    if (!includeSelf && attendeeUsers.length === 0) {
+      throw new ApiError(400, "Add at least one person to book for, or tick “I'm attending this event”.");
+    }
+    const totalSeats = (includeSelf ? 1 : 0) + attendeeUsers.length;
 
     // Member vs non-member pricing. The SERVER decides who is a member: a
     // verified membership number (member_profiles row) — never the form.
     const opts = await getEventOptions(event.id);
-    const seatHolderIds = [user.id, ...attendeeUsers.map((a) => a.id)];
+    const seatHolderIds = [...(includeSelf ? [user.id] : []), ...attendeeUsers.map((a) => a.id)];
     const withMrn = new Set((await db.select({ user_id: memberProfiles.user_id }).from(memberProfiles)
       .where(and(inArray(memberProfiles.user_id, seatHolderIds), isNull(memberProfiles.deleted_at)))).map((r) => r.user_id));
     const roleOf = new Map<string, string>([[user.id, user.primary_role], ...attendeeUsers.map((a) => [a.id, a.primary_role] as [string, string])]);
@@ -293,6 +299,9 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
     }
 
     // â”€â”€ Free event: create the registration row right now â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    if (totalBase === 0 && !includeSelf) {
+      throw new ApiError(400, "Booking for others is only available for paid events. Ask each attendee to register themselves.");
+    }
     if (totalBase === 0) {
       const row = await db.transaction(async (tx) => {
         // Lock the event row FOR UPDATE so concurrent registrations
@@ -365,7 +374,7 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
     for (const id of seatHolderIds) seatPrices[id] = baseFor(id) + gstOn(baseFor(id));
     const totalGst = seatHolderIds.reduce((sum, id) => sum + gstOn(baseFor(id)), 0);
     const totalPaise = totalBase + totalGst;
-    const perSeatTotal = seatPrices[user.id];
+    const perSeatTotal = seatPrices[seatHolderIds[0]];
 
     const provider = "sabpaisa" as const;
 
@@ -397,6 +406,8 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
         // Attendee ids stashed so confirm.ts can create one
         // event_registrations row per attendee. NULL/empty means self-only.
         attendee_user_ids: attendeeUsers.map((a) => a.id),
+        // false → payer is not attending; confirm.ts skips their seat.
+        booker_attends: includeSelf,
       },
     }).returning();
 

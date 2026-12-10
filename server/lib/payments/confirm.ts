@@ -227,11 +227,12 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
     const [event] = await tx.select().from(events).where(eq(events.id, payment.ref_id!)).limit(1);
     if (!event) throw new Error(`Payment ${paymentId}: linked event not found`);
 
-    const metadata = (payment.metadata ?? {}) as { attendee_user_ids?: string[]; seat_count?: number };
+    const metadata = (payment.metadata ?? {}) as { attendee_user_ids?: string[]; seat_count?: number; booker_attends?: boolean };
     const attendeeIds = Array.isArray(metadata.attendee_user_ids) ? metadata.attendee_user_ids : [];
     const bookerId = payment.payer_user_id!;
+    // booker_attends=false → the payer booked only for other people.
     const seatHolders: Array<{ user_id: string; booked_by: string | null }> = [
-      { user_id: bookerId, booked_by: null },
+      ...(metadata.booker_attends === false ? [] : [{ user_id: bookerId, booked_by: null }]),
       ...attendeeIds.map((uid) => ({ user_id: uid, booked_by: bookerId })),
     ];
 
