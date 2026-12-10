@@ -14,6 +14,7 @@ import { createHmac } from "node:crypto";
 import { memberProfiles } from "../../schema/index.js";
 import { getEventOptions } from "../lib/eventOptions.js";
 import { isNonMemberRole } from "../lib/memberStatus.js";
+import { alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
 
 // IST formatter used in notification copy. The events themselves store UTC;
 // users expect to see local time.
@@ -42,6 +43,81 @@ function eventNotifyVars(event: { title: string; slug: string; venue: string | n
 }
 
 export const registrationsRouter = Router();
+
+// ─── Booking seats for people without a portal account ─────────────────────
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+type NewAttendee = { name: string; email: string; phone: string | null; mrn: string | null };
+
+function readNewAttendees(raw: unknown): NewAttendee[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NewAttendee[] = [];
+  const emails = new Set<string>();
+  for (const a of raw.slice(0, 20)) {
+    const name = trim((a as any)?.name).slice(0, 120);
+    const email = trim((a as any)?.email).toLowerCase();
+    const phone = trim((a as any)?.phone).replace(/[^\d+ ]/g, "").slice(0, 20) || null;
+    const mrnRaw = trim((a as any)?.mrn);
+    if (!name) throw new ApiError(400, "Please enter a name for each extra attendee.");
+    if (!EMAIL_RE.test(email)) throw new ApiError(400, `Please enter a valid email for ${name}.`);
+    const mrnDigits = mrnRaw.replace(/\D/g, "");
+    if (mrnRaw && (mrnDigits.length < 4 || mrnDigits.length > 8)) throw new ApiError(400, `Membership number for ${name} doesn't look right.`);
+    if (emails.has(email)) continue;
+    emails.add(email);
+    out.push({ name, email, phone, mrn: mrnDigits || null });
+  }
+  return out;
+}
+
+// Returns a user id per attendee. Match order: membership number → email →
+// create a new account (member if an MRN was given, otherwise guest).
+// New members whose MRN isn't in the ICAI list trigger the admin alert.
+async function resolveNewAttendees(list: NewAttendee[], how: string): Promise<string[]> {
+  const ids: string[] = [];
+  for (const a of list) {
+    if (a.mrn) {
+      const [byMrn] = await db.select({ id: users.id }).from(memberProfiles)
+        .innerJoin(users, eq(users.id, memberProfiles.user_id))
+        .where(and(sql`ltrim(${memberProfiles.mrn}, '0') = ${cleanMrn(a.mrn)}`, isNull(memberProfiles.deleted_at), isNull(users.deleted_at)))
+        .limit(1);
+      if (byMrn) { ids.push(byMrn.id); continue; }
+    }
+    const [byEmail] = await db.select().from(users).where(sql`lower(${users.email}) = ${a.email}`).limit(1);
+    if (byEmail?.deleted_at) throw new ApiError(409, `${a.email} belongs to a closed account. Please contact the branch office.`);
+    if (byEmail) {
+      if (a.mrn) {
+        const [mp] = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles)
+          .where(and(eq(memberProfiles.user_id, byEmail.id), isNull(memberProfiles.deleted_at))).limit(1);
+        if (mp && cleanMrn(mp.mrn) !== cleanMrn(a.mrn)) {
+          throw new ApiError(409, `${a.email} is already linked to a different membership number.`);
+        }
+        if (!mp) {
+          const inDir = await mrnInDirectory(a.mrn);
+          await db.insert(memberProfiles).values({ user_id: byEmail.id, mrn: a.mrn });
+          await db.update(users).set({ signup_mrn: a.mrn, signup_mrn_in_directory: inDir, updated_at: new Date() }).where(eq(users.id, byEmail.id));
+          if (!inDir) alertUnlistedMember(byEmail, a.mrn, how);
+        }
+      }
+      ids.push(byEmail.id);
+      continue;
+    }
+    const inDir = a.mrn ? await mrnInDirectory(a.mrn) : null;
+    const created = await db.transaction(async (tx) => {
+      const [u] = await tx.insert(users).values({
+        name: a.name, email: a.email, phone: a.phone,
+        primary_role: a.mrn ? "member" : "guest", status: "active",
+        ...(a.mrn ? { signup_mrn: a.mrn, signup_mrn_in_directory: inDir } : {}),
+      }).returning();
+      if (a.mrn) await tx.insert(memberProfiles).values({ user_id: u.id, mrn: a.mrn });
+      return u;
+    }).catch((e) => {
+      if (String((e as any)?.code) === "23505") throw new ApiError(409, `${a.name}'s details clash with an existing account. Please search for them instead.`);
+      throw e;
+    });
+    if (a.mrn && inDir === false) alertUnlistedMember(created, a.mrn, how);
+    ids.push(created.id);
+  }
+  return ids;
+}
 
 // â”€â”€â”€ GET /api/events/my-registrations â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Returns just the event IDs the current user is registered for (active /
@@ -96,8 +172,13 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
       seen.add(id);
       attendeeIds.push(id);
     }
+    // People who aren't on the portal yet: { name, email, phone?, mrn? }.
+    // Validated here; accounts are created further down, after the event
+    // checks pass (see resolveNewAttendees).
+    const newAttendees = !req.isGuest ? readNewAttendees(req.body?.new_attendees) : [];
+
     // Soft cap so a bad client can't try to book 500 seats and DoS the DB.
-    if (attendeeIds.length > 20) throw new ApiError(400, "You can book at most 20 additional seats in one payment.");
+    if (attendeeIds.length + newAttendees.length > 20) throw new ApiError(400, "You can book at most 20 additional seats in one payment.");
 
     // Step 1: load the event and run preflight checks outside the txn â€”
     // these reject the request without touching writable state.
@@ -125,6 +206,23 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
     // attendee must (a) exist and not be soft-deleted, and (b) not already
     // be registered for this event. Failing early with a clear message is
     // better than silently dropping them at admin-approve time.
+    // Add the people typed in by hand: find their account (by MRN or email)
+    // or create one, so they get their own registration and dashboard.
+    if (newAttendees.length > 0) {
+      if (event.fee_paise === 0) {
+        throw new ApiError(400, "Group booking is only available for paid events. Ask each attendee to register themselves.");
+      }
+      // Members-only event: everyone added by hand needs a membership number.
+      // Checked before any account is created.
+      const noMrn = newAttendees.find((a) => !a.mrn);
+      if (noMrn && !(await getEventOptions(event.id)).allow_non_members) {
+        throw new ApiError(403, `${noMrn.name} has no membership number, and this event is for members only.`);
+      }
+      for (const id of await resolveNewAttendees(newAttendees, `Booked by ${user.name} for "${event.title}"`)) {
+        if (id !== user.id && !seen.has(id)) { seen.add(id); attendeeIds.push(id); }
+      }
+    }
+
     let attendeeUsers: Array<{ id: string; name: string; email: string; primary_role: string }> = [];
     if (attendeeIds.length > 0) {
       if (event.fee_paise === 0) {
