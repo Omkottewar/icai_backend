@@ -26,8 +26,10 @@ const SENDER_EMAIL    = process.env.EMAIL_FROM_ADDR || "no-reply@icainagpur.in";
 // from SUPABASE_URL + SUPABASE_BUCKET so a storage project migration doesn't
 // need a code change — just re-upload the logo at email-assets/icai-nagpur-logo.png
 // in the new bucket.
+// The Supabase copy was never uploaded (404/400), so the default is now the
+// CA India logo the website already serves (frontend/public/pwa-192.png).
 const LOGO_URL = process.env.EMAIL_LOGO_URL
-  || `${(process.env.SUPABASE_URL || "").replace(/\/+$/, "")}/storage/v1/object/public/${process.env.SUPABASE_BUCKET || "public-content"}/email-assets/icai-nagpur-logo.png`;
+  || `${(process.env.APP_URL || "https://nagpur.icai.org").replace(/\/+$/, "")}/pwa-192.png`;
 
 // Palette mirrors the frontend's ICAI navy + slate scale (--primary etc).
 const C_PRIMARY     = "#1e40af";

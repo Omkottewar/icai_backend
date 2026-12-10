@@ -22,6 +22,7 @@ import {
   users,
 } from "../../schema/index.js";
 import { sendEmail } from "./email.js";
+import { events } from "../../schema/events.js";
 import { sendPush } from "./webpush.js";
 
 export type NotifyInput = {
@@ -32,6 +33,47 @@ export type NotifyInput = {
   /** Overrides the user's contact preference for this single send (e.g. password reset). */
   force_email?: boolean;
 };
+
+// "CA. Om Kottewar" → "Om", "Dr. (Adv.) A. R. Shah" → "Shah".
+// Skips titles (CA, CS, Dr, Shri, Adv …) and single-letter initials so the
+// greeting never reads "Hi CA,".
+const NAME_TITLES = new Set(["ca", "cs", "cma", "dr", "mr", "mrs", "ms", "miss", "shri", "sri", "smt", "adv", "advocate", "er", "prof", "fca", "aca"]);
+export function greetingName(full: string | null | undefined): string {
+  const words = String(full ?? "").replace(/[()]/g, " ").replace(/\./g, ". ").split(/\s+/)
+    .map((w) => w.replace(/[.,]+$/, "")).filter(Boolean);
+  const real = words.filter((w) => !NAME_TITLES.has(w.toLowerCase()));
+  return real.find((w) => w.length > 1) || real[0] || "there";
+}
+
+// Event emails: fill a working "View event" link and a real "Add to
+// calendar" link (Google Calendar) from the event slug when the caller
+// didn't pass them.
+async function eventLinkVars(vars: Record<string, string | number | null | undefined>) {
+  const slug = typeof vars.event_slug === "string" ? vars.event_slug : "";
+  if (!slug) return {};
+  const app = (process.env.APP_URL ?? "").replace(/\/$/, "");
+  const out: Record<string, string> = {};
+  if (!vars.event_link) out.event_link = `${app}/events?event=${encodeURIComponent(slug)}`;
+  const cal = String(vars.calendar_link ?? "");
+  if (!cal || cal === `${app}/events` || cal.endsWith("/events")) {
+    try {
+      const [ev] = await db.select({ title: events.title, starts_at: events.starts_at, ends_at: events.ends_at, venue: events.venue, online_url: events.online_url })
+        .from(events).where(eq(events.slug, slug)).limit(1);
+      if (ev) {
+        const fmt = (d: Date) => new Date(d).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+        const q = new URLSearchParams({
+          action: "TEMPLATE",
+          text: ev.title,
+          dates: `${fmt(ev.starts_at)}/${fmt(ev.ends_at ?? ev.starts_at)}`,
+          details: `${app}/events?event=${slug}`,
+          location: ev.venue || ev.online_url || "",
+        });
+        out.calendar_link = `https://calendar.google.com/calendar/render?${q.toString()}`;
+      }
+    } catch { /* keep the caller's link */ }
+  }
+  return out;
+}
 
 export type NotifyResult = {
   notification_id: string;
@@ -93,10 +135,11 @@ export async function notify(input: NotifyInput): Promise<NotifyResult | null> {
   // Conventional helper variables every template can use without the caller
   // having to pass them. Caller-supplied `vars` win on conflict.
   const enrichedVars = {
-    first_name: (user.name ?? "").split(/\s+/)[0] || user.name || "there",
+    first_name: greetingName(user.name),
     user_name:  user.name,
     user_email: user.email,
     ...vars,
+    ...(await eventLinkVars(vars)),
   };
 
   const title = render(tmpl.inapp_title ?? tmpl.email_subject ?? tmpl.name, enrichedVars);

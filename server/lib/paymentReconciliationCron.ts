@@ -10,7 +10,7 @@
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { payments } from "../../schema/index.js";
-import { enquireTransaction, amountMatches } from "./sabpaisa/client.js";
+import { enquireTransaction, amountMatches, SabPaisaBlockedError } from "./sabpaisa/client.js";
 import { describeSabPaisa } from "./sabpaisa/types.js";
 import { confirmPaymentAndFulfil, markPaymentFailed } from "./payments/confirm.js";
 
@@ -61,10 +61,11 @@ export async function reconcileStuckPayments(): Promise<{ checked: number; confi
   const sabpaisaReconcileEnabled = (process.env.RECONCILE_SABPAISA ?? "").trim() !== "0";
 
   let sabpaisaSkippedThisTick = 0;
+  let sabpaisaBlocked: SabPaisaBlockedError | null = null;
   for (const row of stuck) {
     try {
       if (row.provider === "sabpaisa") {
-        if (!sabpaisaReconcileEnabled) {
+        if (!sabpaisaReconcileEnabled || sabpaisaBlocked) {
           sabpaisaSkippedThisTick++;
           stillPending++;
           continue;
@@ -112,11 +113,19 @@ export async function reconcileStuckPayments(): Promise<{ checked: number; confi
       }
     } catch (err) {
       errored++;
+      // Firewall block applies to every row — stop asking this tick and
+      // log one line instead of a stack trace per payment.
+      if (err instanceof SabPaisaBlockedError) { sabpaisaBlocked = err; continue; }
       // eslint-disable-next-line no-console
       console.error(`[paymentReconciliationCron] row ${row.id} (${row.provider}) failed:`, err);
     }
   }
 
+  if (sabpaisaBlocked) {
+    // eslint-disable-next-line no-console
+    console.warn(`[paymentReconciliationCron] ${sabpaisaBlocked.message}. Skipped the other ${sabpaisaSkippedThisTick} SabPaisa row(s) this run.`);
+    sabpaisaSkippedThisTick = 0;
+  }
   if (sabpaisaSkippedThisTick > 0) {
     // One log line per tick, not per row. Visible to ops but doesn't
     // storm the log pipeline the way the 403 stack traces did.

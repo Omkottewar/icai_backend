@@ -80,6 +80,21 @@ export function parseEncResponse(encResponse: string): SabPaisaResponse | null {
   }
 }
 
+// SabPaisa's API hosts sit behind a firewall that rejects requests with no
+// browser-like User-Agent (Node's fetch sends "node"). Send one explicitly.
+const API_HEADERS = {
+  "Content-Type": "application/json",
+  Accept: "application/json",
+  "User-Agent": "Mozilla/5.0 (compatible; ICAI-Nagpur-Portal/1.0; +https://nagpur.icai.org)",
+};
+
+/** SabPaisa's firewall answered with an HTML block page instead of JSON. */
+export class SabPaisaBlockedError extends Error {
+  constructor(public status: number) {
+    super(`SabPaisa API blocked the request (HTTP ${status}) — the server's IP is probably not whitelisted by SabPaisa`);
+  }
+}
+
 // ─── 3. Transaction Enquiry ───────────────────────────────────────────────
 export async function enquireTransaction(clientTxnId: string): Promise<{ outcome: SabPaisaOutcome; response: SabPaisaResponse | null }> {
   const cfg = sabpaisaConfig();
@@ -90,11 +105,14 @@ export async function enquireTransaction(clientTxnId: string): Promise<{ outcome
 
   const res = await fetch(cfg.enquiryUrl, {
     method:  "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: API_HEADERS,
     body:    JSON.stringify({ clientCode: cfg.clientCode, statusTransEncData }),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`SabPaisa enquiry HTTP ${res.status}: ${text.slice(0, 300)}`);
+  if ((res.status === 403 || res.status === 401) && /^\s*<(!doctype|html|!--)/i.test(text)) {
+    throw new SabPaisaBlockedError(res.status);
+  }
+  if (!res.ok) throw new Error(`SabPaisa enquiry HTTP ${res.status}: ${text.replace(/\s+/g, " ").slice(0, 200)}`);
 
   let json: { statusResponseData?: string; data?: { statusResponseData?: string } } = {};
   try { json = JSON.parse(text); } catch { throw new Error(`SabPaisa enquiry: non-JSON response: ${text.slice(0, 300)}`); }
@@ -131,7 +149,7 @@ export async function refundTransaction(input: SabPaisaRefundInput): Promise<Sab
 
   const res = await fetch(cfg.refundUrl, {
     method:  "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: API_HEADERS,
     body:    JSON.stringify({ clientCode: cfg.clientCode, refundQuery: sabpaisaEncrypt(plain, cfg.authKey, cfg.authIv, "api") }),
   });
   const text = await res.text();
