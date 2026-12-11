@@ -1,6 +1,7 @@
 import { and, eq, gte, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { payments } from "../../schema/index.js";
+import { realPayer } from "./testAccounts.js";
 
 // Monthly revenue aggregation utilities.
 //
@@ -41,6 +42,7 @@ export async function getMonthlyRevenue(
       gte(payments.created_at, fromDate),
       lt(payments.created_at, toDate),
       isNull(payments.deleted_at),
+      realPayer(),
     ))
     .groupBy(sql`date_trunc('month', ${payments.created_at})`)
     .orderBy(sql`date_trunc('month', ${payments.created_at})`);

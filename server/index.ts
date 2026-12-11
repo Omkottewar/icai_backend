@@ -67,6 +67,7 @@ import { scholarshipsRouter } from "./routes/scholarships.js";
 import { speakerEventsRouter } from "./routes/speakerEvents.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { sabpaisaPaymentsRouter } from "./routes/payments-sabpaisa.js";
+import { ensureTestAccountsColumn } from "./lib/testAccounts.js";
 
 const app = express();
 
@@ -296,6 +297,9 @@ const port = Number(process.env.PORT ?? 4000);
 const bindHost = "0.0.0.0";
 // Hold a reference to the http.Server so we can attach the WebSocket upgrade
 // handler. The WS endpoint shares this port — clients connect to ws(s)://host/ws/...
+// Make sure users.is_test exists before anything filters on it.
+ensureTestAccountsColumn().catch((e) => console.error("[boot] users.is_test column", e)); // eslint-disable-line no-console
+
 const server = app.listen(port, bindHost, () => {
   // eslint-disable-next-line no-console
   console.log(`API listening on http://${bindHost}:${port}`);

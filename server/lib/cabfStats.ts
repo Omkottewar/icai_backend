@@ -1,6 +1,7 @@
 import { and, count, eq, gte, lt, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { cabfAssistanceRequests, payments } from "../../schema/index.js";
+import { realPayer } from "./testAccounts.js";
 
 // CABF (CA Benevolent Fund) aggregation utilities for the Treasurer's
 // dashboard. The branch collects CABF contributions from members; receipts
@@ -32,6 +33,7 @@ export async function getCabfStats(): Promise<CabfStats> {
     .where(and(
       eq(payments.purpose, "cabf_donation"),
       eq(payments.status, "success"),
+      realPayer(),
       gte(payments.created_at, monthStart),
       lt(payments.created_at, nextMonth),
     ));

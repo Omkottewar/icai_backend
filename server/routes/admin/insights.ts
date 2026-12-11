@@ -36,6 +36,7 @@ import {
 } from "../../../schema/index.js";
 import type { AuthedRequest } from "../../middleware/requireUser.js";
 import { handleApiError } from "../../lib/apiError.js";
+import { realPayer } from "../../lib/testAccounts.js";
 
 export const insightsAdminRouter = Router();
 
@@ -151,6 +152,7 @@ insightsAdminRouter.get("/alerts", async (_req: AuthedRequest, res, next) => {
         .where(and(
           eq(payments.status, "pending_verification"),
           isNull(payments.deleted_at),
+          realPayer(),
           lt(payments.created_at, t24h),
         )),
 

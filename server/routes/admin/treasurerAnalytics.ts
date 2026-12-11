@@ -16,6 +16,7 @@ import { and, eq, gte, isNull, lt, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
 import { bills, events, eventRegistrations, expenseCategories, payments } from "../../../schema/index.js";
 import { handleApiError } from "../../lib/apiError.js";
+import { realPayer } from "../../lib/testAccounts.js";
 
 export const treasurerAnalyticsAdminRouter = Router();
 
@@ -89,6 +90,7 @@ treasurerAnalyticsAdminRouter.get("/", async (_req, res, next) => {
         gte(payments.created_at, fyStart),
         lt(payments.created_at, now),
         isNull(payments.deleted_at),
+        realPayer(),
       ));
 
     const [lyRevenue] = await db.select({
@@ -100,6 +102,7 @@ treasurerAnalyticsAdminRouter.get("/", async (_req, res, next) => {
         gte(payments.created_at, lyFyStart),
         lt(payments.created_at, lySameToday),
         isNull(payments.deleted_at),
+        realPayer(),
       ));
 
     const [ytdExpense] = await db.select({
@@ -199,6 +202,7 @@ treasurerAnalyticsAdminRouter.get("/mis-export", async (req, res, next) => {
         gte(payments.created_at, startD),
         lt(payments.created_at, endD),
         isNull(payments.deleted_at),
+        realPayer(),
       ));
 
     const [exp] = await db.select({

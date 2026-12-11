@@ -22,6 +22,7 @@ import {
 } from "../../../schema/index.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { addReportSheet, newReportWorkbook, sendReport, sendWorkbook } from "../../lib/reportsXlsx.js";
+import { notTestUser, realPayer, REAL_PAYER_P } from "../../lib/testAccounts.js";
 
 export const reportsAdminRouter = Router();
 
@@ -75,6 +76,7 @@ reportsAdminRouter.get("/event-registrations.xlsx", async (req, res, next) => {
       .where(and(
         eq(eventRegistrations.event_id, eventId),
         isNull(eventRegistrations.deleted_at),
+        notTestUser(eventRegistrations.user_id),
       ))
       .orderBy(asc(users.name));
 
@@ -117,7 +119,7 @@ reportsAdminRouter.get("/payments-ledger.xlsx", async (req, res, next) => {
     const status = trim(req.query.status);
     const purpose = trim(req.query.purpose);
 
-    const conds: any[] = [isNull(payments.deleted_at)];
+    const conds: any[] = [isNull(payments.deleted_at), realPayer()];
     if (from) conds.push(gte(payments.created_at, new Date(from)));
     if (to) {
       const toDate = new Date(to);
@@ -253,7 +255,7 @@ reportsAdminRouter.get("/payments-full.xlsx", async (req, res, next) => {
       LEFT JOIN job_postings jp    ON p.purpose = 'job_posting' AND jp.id = p.ref_id
       LEFT JOIN employers emp      ON emp.id = jp.employer_id
       LEFT JOIN users vu           ON vu.id = p.verified_by
-      WHERE p.deleted_at IS NULL ${fromSql} ${toSql}
+      WHERE p.deleted_at IS NULL AND ${REAL_PAYER_P} ${fromSql} ${toSql}
       ORDER BY p.created_at DESC
     `)) as unknown as Array<Record<string, any>>;
 
@@ -288,7 +290,7 @@ reportsAdminRouter.get("/payments-full.xlsx", async (req, res, next) => {
       JOIN users a                 ON a.id = er.user_id
       LEFT JOIN users b            ON b.id = COALESCE(er.booked_by_user_id, p.payer_user_id)
       LEFT JOIN member_profiles mp ON mp.user_id = a.id
-      WHERE p.deleted_at IS NULL ${fromSql} ${toSql}
+      WHERE p.deleted_at IS NULL AND ${REAL_PAYER_P} ${fromSql} ${toSql}
       ORDER BY e.starts_at DESC, e.title, a.name
     `)) as unknown as Array<Record<string, any>>;
 
@@ -316,7 +318,7 @@ reportsAdminRouter.get("/payments-full.xlsx", async (req, res, next) => {
       LEFT JOIN job_postings jp ON p.purpose = 'job_posting' AND jp.id = p.ref_id
       LEFT JOIN users rq       ON rq.id = r.requested_by
       LEFT JOIN users ap       ON ap.id = r.approved_by
-      WHERE p.deleted_at IS NULL ${fromSql} ${toSql}
+      WHERE p.deleted_at IS NULL AND ${REAL_PAYER_P} ${fromSql} ${toSql}
       ORDER BY r.requested_at DESC
     `)) as unknown as Array<Record<string, any>>;
 

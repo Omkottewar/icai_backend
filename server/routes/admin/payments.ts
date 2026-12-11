@@ -19,6 +19,7 @@ import { storage } from "../../lib/storage.js";
 import { buildInitRedirect, enquireTransaction, amountMatches, paiseToRupees } from "../../lib/sabpaisa/client.js";
 import { describeSabPaisa } from "../../lib/sabpaisa/types.js";
 import { confirmPaymentAndFulfil, markPaymentFailed } from "../../lib/payments/confirm.js";
+import { realPayer, REAL_PAYER_P } from "../../lib/testAccounts.js";
 
 // Compact helper: null for empty paths so the admin UI can skip the
 // "View screenshot" link when no attachment was submitted.
@@ -47,7 +48,8 @@ paymentsAdminRouter.get("/", async (req, res, next) => {
     const pageSize = Math.min(200, Math.max(5, Number(req.query.pageSize) || 50));
     const offset = (page - 1) * pageSize;
 
-    const conds: any[] = [];
+    // Test accounts' payments are hidden unless ?include_test=1.
+    const conds: any[] = String(req.query.include_test ?? "") === "1" ? [] : [realPayer()];
     if (status && (STATUSES as readonly string[]).includes(status))   conds.push(eq(payments.status, status as any));
     if (purpose && (PURPOSES as readonly string[]).includes(purpose)) conds.push(eq(payments.purpose, purpose as any));
     if (from) conds.push(gte(payments.created_at, new Date(from)));
@@ -122,8 +124,8 @@ paymentsAdminRouter.get("/summary", async (req, res, next) => {
         count(*)::int                                                                                AS total_count,
         count(*) FILTER (WHERE status = 'success')::int                                              AS success_count,
         count(*) FILTER (WHERE status = 'failed')::int                                               AS failed_count
-      FROM payments
-      WHERE created_at >= ${sinceSql}
+      FROM payments p
+      WHERE created_at >= ${sinceSql} AND ${REAL_PAYER_P}
     `)) as unknown as Array<{
       success_paise: string; refunded_paise: string; failed_paise: string;
       total_count: number; success_count: number; failed_count: number;
@@ -132,8 +134,8 @@ paymentsAdminRouter.get("/summary", async (req, res, next) => {
     const byPurpose = (await db.execute(sql`
       SELECT purpose, count(*)::int AS count,
              coalesce(sum(amount_paise) FILTER (WHERE status = 'success'), 0)::bigint AS success_paise
-      FROM payments
-      WHERE created_at >= ${sinceSql}
+      FROM payments p
+      WHERE created_at >= ${sinceSql} AND ${REAL_PAYER_P}
       GROUP BY purpose
       ORDER BY success_paise DESC
     `)) as unknown as Array<{ purpose: string; count: number; success_paise: string }>;
@@ -184,7 +186,7 @@ paymentsAdminRouter.get("/pending-verification", async (_req, res, next) => {
       .leftJoin(users, eq(users.id, payments.payer_user_id))
       .leftJoin(events, and(eq(events.id, payments.ref_id), eq(payments.ref_type, "event")))
       .leftJoin(files, eq(files.id, payments.upi_screenshot_file_id))
-      .where(eq(payments.status, "pending_verification"))
+      .where(and(eq(payments.status, "pending_verification"), realPayer()))
       .orderBy(desc(payments.updated_at));
     res.json({ rows: rows.map((r) => ({
       ...r,

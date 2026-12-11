@@ -2,6 +2,7 @@ import type { Response } from "express";
 import { and, eq, gte, lt, isNull, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { payments, paymentRefunds, bills, iutTransfers, cabfAssistanceRequests, users, events } from "../../schema/index.js";
+import { realPayer } from "./testAccounts.js";
 
 // FY consolidated CSV export.
 //
@@ -71,6 +72,7 @@ export async function streamFyCsv(
       gte(payments.created_at, fyStart),
       lt(payments.created_at, fyEnd),
       isNull(payments.deleted_at),
+      realPayer(),
     ));
   for (const r of paymentRows) {
     res.write(csvRow([
