@@ -26,7 +26,7 @@ import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
 import { loginLimiter, signupLimiter, forgotPasswordLimiter } from "../middleware/rateLimit.js";
 import { validatePassword } from "../auth/password.js";
-import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
+import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { db } from "../../db/client.js";
 import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles } from "../../schema/index.js";
 
@@ -218,8 +218,10 @@ authRouter.get("/check-mrn", async (req, res, next) => {
       .where(sql`ltrim(${icaiMemberMaster.mrn}, '0') = ${cleanMrn(mrn)}`)
       .limit(1);
 
+    const own = await mrnOwnership(mrn, String(req.query.email ?? ""));
     return res.json({
       ok: true,
+      taken: own.taken,
       exists: Boolean(row),
       gating_enabled: gatingEnabled,
       profile: row ?? null,
@@ -231,9 +233,12 @@ authRouter.get("/check-mrn", async (req, res, next) => {
 // Skips silently if that MRN already belongs to another account (the admin
 // sorts that out — the member can still link it from the booking form).
 async function ensureMemberProfileFromSignup(userId: string): Promise<{ mrn: string } | null> {
-  const [u] = await db.select({ signup_mrn: users.signup_mrn }).from(users).where(eq(users.id, userId)).limit(1);
+  const [u] = await db.select({ signup_mrn: users.signup_mrn, email: users.email }).from(users).where(eq(users.id, userId)).limit(1);
   const mrn = (u?.signup_mrn ?? "").replace(/\D/g, "");
   if (mrn.length < 4) return null;
+  // Never link a number that another account holds, or that the ICAI list
+  // gives to a different email (that needs the emailed code).
+  if (!(await mrnOwnership(mrn, u!.email, userId)).canLink) return null;
   const [taken] = await db.select({ user_id: memberProfiles.user_id }).from(memberProfiles)
     .where(sql`ltrim(${memberProfiles.mrn}, '0') = ltrim(${mrn}, '0')`).limit(1);
   if (taken) return taken.user_id === userId ? { mrn } : null;
@@ -276,6 +281,7 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
     //      still lets everyone through so the admin can decide case-by-case.
     let signupMrn: string | null = null;
     let signupMrnInDirectory: boolean | null = null;
+    let signupMrnCanLink = false;
     if (parsedRole === "member") {
       signupMrn = (typeof req.body?.mrn === "string" ? req.body.mrn.trim() : "") || null;
 
@@ -289,6 +295,12 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
         });
       }
       signupMrnInDirectory = await mrnInDirectory(signupMrn);
+      // One membership number, one account.
+      const own = await mrnOwnership(signupMrn, email);
+      if (own.taken) {
+        return res.status(409).json({ error: "mrn_taken", message: MRN_TAKEN_MESSAGE });
+      }
+      signupMrnCanLink = own.canLink;
 
       const [flag] = await db
         .select()
@@ -376,8 +388,10 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
       await db.update(users)
         .set({ signup_mrn: signupMrn, signup_mrn_in_directory: signupMrnInDirectory })
         .where(eq(users.id, result.user.id));
-      // Link the MRN to the account now, so the member isn't asked again.
-      await ensureMemberProfileFromSignup(result.user.id);
+      // Link the MRN now (so the member isn't asked again) only when it's
+      // safe: the ICAI list doesn't name a different email for it. Otherwise
+      // they confirm it with a code to that email when they first book.
+      if (signupMrnCanLink) await ensureMemberProfileFromSignup(result.user.id);
     }
 
     // Tell the admins (in the background — never blocks the sign-up).

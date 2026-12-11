@@ -23,7 +23,7 @@ import { and, eq, gte, isNull, sql } from "drizzle-orm";
 import rateLimit from "express-rate-limit";
 import { db } from "../../db/client.js";
 import { users, memberProfiles, icaiMemberMaster, memberOtps, oauthLinks, eventRegistrations, payments } from "../../schema/index.js";
-import { alertUnlistedMember } from "../lib/signupAlerts.js";
+import { alertUnlistedMember, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sendEmail } from "../lib/email.js";
@@ -245,6 +245,8 @@ memberVerifyRouter.post("/start-new", lookupLimiter, async (req: AuthedRequest, 
     if (!validEmail(email)) throw new ApiError(400, "Please enter a valid email address.");
     if (!/^\+?\d[\d\s-]{7,}$/.test(phone)) throw new ApiError(400, "Please enter a valid phone number.");
     if (await findMrn(mrn)) throw new ApiError(409, "We already have this membership number. Please go back and enter it again to get a code.");
+    // Also refuse a number another account gave at sign-up (one MRN, one account).
+    if ((await mrnOwnership(mrn, email)).taken) throw new ApiError(409, MRN_TAKEN_MESSAGE);
 
     const otp_id = await issueCode({ purpose: "new", mrn, email, name, pending: { name, email, phone } });
     res.json({ otp_id, masked: { email: maskEmail(email) } });
@@ -348,6 +350,8 @@ memberVerifyRouter.post("/link/start", lookupLimiter, requireUser, async (req: A
 
     const mrn = normaliseMrn(req.body?.mrn);
     const found = await findMrn(mrn);
+    // Another account already gave this number at sign-up → one MRN, one account.
+    if (!found && (await mrnOwnership(mrn, me.email, me.id)).taken) throw new ApiError(409, MRN_TAKEN_MESSAGE);
 
     if (found?.kind === "user") {
       const [hasLogin] = await db.select({ id: oauthLinks.id }).from(oauthLinks).where(eq(oauthLinks.user_id, found.user_id)).limit(1);

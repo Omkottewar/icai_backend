@@ -835,8 +835,16 @@ async function pdfTextFor(storagePath: string): Promise<string> {
 // them, ingestion picks them up; until then each probe swallows the
 // "relation does not exist" error and contributes nothing.
 async function collectOptionalTextDocs(docs: PublicDoc[]): Promise<void> {
+  // Ask Postgres which of these tables exist first. Selecting from a missing
+  // table was caught here, but Postgres still logged a 42P01 "relation does
+  // not exist" error for every probe on every sweep (every 15 min).
+  const [exists] = (await db.execute(sql`
+    SELECT to_regclass('public.circulars') IS NOT NULL AS circulars,
+           to_regclass('public.standards') IS NOT NULL AS standards,
+           to_regclass('public.faqs')      IS NOT NULL AS faqs`)) as unknown as Array<{ circulars: boolean; standards: boolean; faqs: boolean }>;
+
   // circulars: id, title, body/summary, url, published/visibility
-  await probeTable(
+  if (exists?.circulars) await probeTable(
     sql`SELECT id::text AS id, title,
                COALESCE(summary, body, '') AS body,
                url
@@ -855,7 +863,7 @@ async function collectOptionalTextDocs(docs: PublicDoc[]): Promise<void> {
   );
 
   // standards: id, code/title, body
-  await probeTable(
+  if (exists?.standards) await probeTable(
     sql`SELECT id::text AS id,
                COALESCE(title, code, 'Standard') AS title,
                COALESCE(body, description, '') AS body,
@@ -874,7 +882,7 @@ async function collectOptionalTextDocs(docs: PublicDoc[]): Promise<void> {
   );
 
   // faqs: id, question, answer
-  await probeTable(
+  if (exists?.faqs) await probeTable(
     sql`SELECT id::text AS id, question, answer
         FROM faqs
         WHERE COALESCE(is_public, true) = true`,

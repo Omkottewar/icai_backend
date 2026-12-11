@@ -80,6 +80,14 @@ async function resolveNewAttendees(list: NewAttendee[], how: string): Promise<st
         .where(and(sql`ltrim(${memberProfiles.mrn}, '0') = ${cleanMrn(a.mrn)}`, isNull(memberProfiles.deleted_at), isNull(users.deleted_at)))
         .limit(1);
       if (byMrn) { ids.push(byMrn.id); continue; }
+      // Another account gave this number at sign-up but hasn't linked it yet:
+      // don't create a second account for the same member.
+      const [declared] = (await db.execute(sql`
+        SELECT id FROM users
+        WHERE ltrim(regexp_replace(coalesce(signup_mrn, ''), '\D', '', 'g'), '0') = ${cleanMrn(a.mrn)}
+          AND deleted_at IS NULL AND lower(email) <> ${a.email}
+        LIMIT 1`)) as unknown as Array<{ id: string }>;
+      if (declared) throw new ApiError(409, `Membership number ${a.mrn} is already registered on the portal. Search for ${a.name} by name or email instead.`);
     }
     const [byEmail] = await db.select().from(users).where(sql`lower(${users.email}) = ${a.email}`).limit(1);
     if (byEmail?.deleted_at) throw new ApiError(409, `${a.email} belongs to a closed account. Please contact the branch office.`);

@@ -10,7 +10,7 @@ import {
 } from "../../schema/index.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
-import { alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
+import { alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 
 export const onboardingRouter = Router();
 
@@ -52,14 +52,16 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
     // Members: check the MRN against the ICAI member list. Covers Google
     // sign-ups, which give their MRN here rather than on the sign-up form.
     // A number not in the list never blocks — admins are alerted once per number.
-    let mrnCheck: { mrn: string; inDirectory: boolean; alert: boolean } | null = null;
+    let mrnCheck: { mrn: string; inDirectory: boolean; alert: boolean; canLink: boolean } | null = null;
     if (role === "member") {
       const mrn = trim(req.body.mrn);
       if (!mrn || !cleanMrn(mrn)) throw new ApiError(400, "Membership Registration Number (MRN) is required");
+      const own = await mrnOwnership(mrn, user.email, user.id);
+      if (own.taken) throw new ApiError(409, MRN_TAKEN_MESSAGE);
       const inDirectory = await mrnInDirectory(mrn);
       const [prev] = await db.select({ signup_mrn: users.signup_mrn }).from(users).where(eq(users.id, user.id)).limit(1);
       const changed = cleanMrn(prev?.signup_mrn) !== cleanMrn(mrn);
-      mrnCheck = { mrn, inDirectory, alert: !inDirectory && changed };
+      mrnCheck = { mrn, inDirectory, alert: !inDirectory && changed, canLink: own.canLink };
     }
 
     await db.transaction(async (tx) => {
@@ -82,11 +84,15 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
           .where(eq(memberProfiles.user_id, user.id))
           .limit(1);
 
+        // The MRN is linked here only when that's safe (mrnOwnership): if the
+        // ICAI list gives it to another email, the member confirms it with an
+        // emailed code when they first book (member-verify link flow).
+        const linkMrn = mrnCheck!.canLink;
         if (existing[0]) {
           await tx.update(memberProfiles).set({
-            mrn, is_fca: isFca, is_practising: isPractising, gender, city, pincode,
+            ...(linkMrn ? { mrn } : {}), is_fca: isFca, is_practising: isPractising, gender, city, pincode,
           }).where(eq(memberProfiles.user_id, user.id));
-        } else {
+        } else if (linkMrn) {
           await tx.insert(memberProfiles).values({
             user_id: user.id, mrn, is_fca: isFca, is_practising: isPractising, gender, city, pincode,
           });

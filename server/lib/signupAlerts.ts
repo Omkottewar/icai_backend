@@ -100,3 +100,37 @@ export function alertStudentAwaitingApproval(p: Person, how: string) {
     linkLabel: "Open Sign-up approvals",
   }).catch((e) => console.warn("[signupAlerts] failed", e)); // eslint-disable-line no-console
 }
+
+// ─── One membership number = one account ──────────────────────────────────
+// `taken`: another live account already holds this MRN — linked to it
+// (member_profiles) or given on its sign-up form (users.signup_mrn).
+// `canLink`: safe to link to `email` without an email code — nobody holds
+// it, and the ICAI member list either doesn't have it or lists this email.
+// Otherwise the member confirms it later with a code sent to the email in
+// the ICAI list (member-verify link flow).
+export async function mrnOwnership(mrnRaw: string, email: string, selfUserId?: string | null) {
+  const mrn = cleanMrn(mrnRaw);
+  const empty = { mrn, taken: false, canLink: false, inDirectory: false, directoryEmail: null as string | null };
+  if (!mrn) return empty;
+  const self = selfUserId ?? "00000000-0000-0000-0000-000000000000";
+  const [linked] = (await db.execute(sql`
+    SELECT 1 FROM member_profiles mp JOIN users u ON u.id = mp.user_id
+    WHERE ltrim(mp.mrn, '0') = ${mrn} AND mp.deleted_at IS NULL AND u.deleted_at IS NULL
+      AND mp.user_id <> ${self}::uuid
+    LIMIT 1`)) as unknown as Array<unknown>;
+  const [declared] = (await db.execute(sql`
+    SELECT 1 FROM users u
+    WHERE ltrim(regexp_replace(coalesce(u.signup_mrn, ''), '\\D', '', 'g'), '0') = ${mrn}
+      AND u.deleted_at IS NULL AND u.id <> ${self}::uuid
+    LIMIT 1`)) as unknown as Array<unknown>;
+  const [dir] = await db.select({ email: icaiMemberMaster.email }).from(icaiMemberMaster)
+    .where(sql`ltrim(${icaiMemberMaster.mrn}, '0') = ${mrn}`).limit(1);
+  const taken = Boolean(linked || declared);
+  const directoryEmail = dir?.email?.trim().toLowerCase() || null;
+  const canLink = !taken && (!dir || !directoryEmail || directoryEmail === email.trim().toLowerCase());
+  return { mrn, taken, canLink, inDirectory: Boolean(dir), directoryEmail };
+}
+
+export const MRN_TAKEN_MESSAGE =
+  "This membership number is already registered on the portal. Please sign in with that account, " +
+  "or contact the branch office (nagpur@icai.org) if you think this is a mistake.";
