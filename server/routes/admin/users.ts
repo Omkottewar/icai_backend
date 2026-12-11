@@ -8,6 +8,7 @@ import {
 import type { AuthedRequest } from "../../middleware/requireUser.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
+import { notTestUser } from "../../lib/testAccounts.js";
 
 export const usersAdminRouter = Router();
 
@@ -56,7 +57,8 @@ usersAdminRouter.get("/", async (req, res, next) => {
     const pageSize = Math.min(100, Math.max(5, Number(req.query.pageSize) || 25));
     const offset = (page - 1) * pageSize;
 
-    const conds = [isNull(users.deleted_at)];
+    // Test accounts (users.is_test, set in the database) never show here.
+    const conds = [isNull(users.deleted_at), notTestUser(users.id)];
     if (status && USER_STATUSES.includes(status as any)) conds.push(eq(users.status, status as any));
     if (primary_role && PRIMARY_ROLES.includes(primary_role as any)) conds.push(eq(users.primary_role, primary_role as any));
     if (q) {
@@ -202,7 +204,7 @@ usersAdminRouter.get("/export.csv", async (req, res, next) => {
     const status = trim(req.query.status);
     const primary_role = trim(req.query.primary_role);
 
-    const conds: any[] = [isNull(users.deleted_at)];
+    const conds: any[] = [isNull(users.deleted_at), notTestUser(users.id)];
     if (status && USER_STATUSES.includes(status as any)) conds.push(eq(users.status, status as any));
     if (primary_role && PRIMARY_ROLES.includes(primary_role as any)) conds.push(eq(users.primary_role, primary_role as any));
     if (q) conds.push(or(ilike(users.name, `%${q}%`), ilike(users.email, `%${q}%`))!);

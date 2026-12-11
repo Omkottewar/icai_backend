@@ -4,6 +4,7 @@ import { db } from "../../../db/client.js";
 import { eventRegistrations, events, users, committees } from "../../../schema/index.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
+import { notTestUser } from "../../lib/testAccounts.js";
 
 export const registrationsAdminRouter = Router();
 
@@ -38,7 +39,8 @@ function buildRegistrationFilters(query: Record<string, unknown>) {
   const when         = trim(query.when);                // 'upcoming' | 'past'
   const member_type  = trim(query.member_type);         // 'member' | 'non_member' | 'mrn_unverified'
 
-  const conds: any[] = [isNull(eventRegistrations.deleted_at)];
+  // Seats held by test accounts (users.is_test) are left out.
+  const conds: any[] = [isNull(eventRegistrations.deleted_at), notTestUser(eventRegistrations.user_id)];
 
   // Multi-event takes precedence over single event_id when both are
   // supplied — the multi-select picker on the frontend sends
