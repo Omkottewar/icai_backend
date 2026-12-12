@@ -67,9 +67,15 @@ async function alertAdmins(a: { title: string; intro: string; rows: Array<[strin
         link_url: a.link, metadata: { kind: a.kind, user_id: a.userId },
       });
     } catch (e) { console.warn("[signupAlerts] in-app failed", e); } // eslint-disable-line no-console
-    try {
-      await sendEmail({ to: admin.email, subject: a.title, body, html });
-    } catch (e) { console.warn("[signupAlerts] email failed", e); } // eslint-disable-line no-console
+    // Email copy is OFF by default — one email per admin per signup was
+    // using up the daily email limit meant for users (verification,
+    // bookings). Admins still get the bell notification above.
+    // Set SIGNUP_ALERT_EMAILS=1 to turn the emails back on.
+    if (process.env.SIGNUP_ALERT_EMAILS === "1") {
+      try {
+        await sendEmail({ to: admin.email, subject: a.title, body, html });
+      } catch (e) { console.warn("[signupAlerts] email failed", e); } // eslint-disable-line no-console
+    }
   }
 }
 

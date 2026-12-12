@@ -16,6 +16,49 @@
 import "dotenv/config";
 import { renderEmailHtml } from "./emailTemplate.js";
 
+// ── Backup provider: Brevo ────────────────────────────────────────────
+// Resend's free plan allows 100 emails/day. When Resend refuses (daily
+// limit or any other error), the same email goes out through Brevo
+// (free plan: 300/day) if BREVO_API_KEY is set. After Resend reports its
+// daily limit we skip it until the limit resets (midnight UTC = 5:30 AM IST).
+// The Brevo account must have the same sending domain as EMAIL_FROM verified.
+let resendQuotaHitUntil = 0;
+
+function nextUtcMidnight(): number {
+  const d = new Date();
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1);
+}
+
+function isQuotaError(msg: string): boolean {
+  return /quota|daily_quota|rate.?limit|too many/i.test(msg);
+}
+
+function parseFrom(from: string): { name?: string; email: string } {
+  const m = from.match(/^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/);
+  return m ? { name: m[1].trim() || undefined, email: m[2].trim() } : { email: from.trim() };
+}
+
+async function sendViaBrevo(from: string, input: { to: string; subject: string; text: string; html: string }): Promise<SendEmailResult> {
+  try {
+    const r = await fetch("https://api.brevo.com/v3/smtp/email", {
+      method: "POST",
+      headers: { "api-key": process.env.BREVO_API_KEY!, "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({
+        sender: parseFrom(from),
+        to: [{ email: input.to }],
+        subject: input.subject,
+        textContent: input.text,
+        htmlContent: input.html,
+      }),
+    });
+    const j: any = await r.json().catch(() => ({}));
+    if (!r.ok) return { status: "failed", error: `brevo: ${j?.message || `HTTP ${r.status}`}` };
+    return { status: "sent", messageId: j?.messageId ? `brevo:${j.messageId}` : "brevo" };
+  } catch (err) {
+    return { status: "failed", error: `brevo: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
 let clientPromise: Promise<any> | null = null;
 let clientDisabled = false;
 
@@ -106,6 +149,11 @@ export async function sendEmail(input: SendEmailInput): Promise<SendEmailResult>
   }
 
   const client = await getClient();
+  const brevoOn = Boolean(process.env.BREVO_API_KEY);
+  if (!client && brevoOn) {
+    return sendViaBrevo(from, { to: input.to, subject: input.subject, text: input.body,
+      html: input.html ?? renderEmailHtml({ subject: input.subject, body: input.body }) });
+  }
   if (!client) {
     if (process.env.NODE_ENV === "production") {
       return { status: "failed", error: "resend_not_configured" };
@@ -123,6 +171,12 @@ export async function sendEmail(input: SendEmailInput): Promise<SendEmailResult>
   const html = input.html
     ?? renderEmailHtml({ subject: input.subject, body: input.body });
 
+  const backup = () => sendViaBrevo(from, { to: input.to, subject: input.subject, text: input.body, html });
+
+  // Resend's daily limit already hit today → go straight to the backup.
+  if (brevoOn && Date.now() < resendQuotaHitUntil) return backup();
+
+  let result: SendEmailResult;
   try {
     const { data, error } = await client.emails.send({
       from,
@@ -132,16 +186,23 @@ export async function sendEmail(input: SendEmailInput): Promise<SendEmailResult>
       html,
     });
     if (error) {
-      return {
-        status: "failed",
-        error: typeof error === "string" ? error : (error.message || JSON.stringify(error)),
-      };
+      const msg = typeof error === "string" ? error : `${error.name ?? ""} ${error.message || JSON.stringify(error)}`;
+      result = { status: "failed", error: msg.trim() };
+    } else {
+      return { status: "sent", messageId: data?.id };
     }
-    return { status: "sent", messageId: data?.id };
   } catch (err) {
-    return {
-      status: "failed",
-      error: err instanceof Error ? err.message : String(err),
-    };
+    result = { status: "failed", error: err instanceof Error ? err.message : String(err) };
   }
+
+  if (isQuotaError(result.error)) {
+    if (Date.now() >= resendQuotaHitUntil) {
+      // eslint-disable-next-line no-console
+      console.warn(`[email] Resend daily limit reached — ${brevoOn ? "using Brevo until 5:30 AM IST" : "no BREVO_API_KEY set, emails will fail until 5:30 AM IST"}`);
+    }
+    resendQuotaHitUntil = nextUtcMidnight();
+  }
+  if (!brevoOn) return result;
+  const b = await backup();
+  return b.status === "sent" ? b : { status: "failed", error: `${result.error} | ${"error" in b ? b.error : ""}` };
 }
