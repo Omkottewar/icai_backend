@@ -79,6 +79,26 @@ const app = express();
 // safe in dev (no forwarded header) and in any single-proxy deployment.
 app.set("trust proxy", 1);
 
+// Response timing: every API response carries `Server-Timing: app;dur=<ms>`
+// (visible in the browser's Network tab), and anything slower than 1.5 s is
+// logged as "[slow] …" — so "the site is slow" can be split into server time
+// vs network time straight from `fly logs`.
+app.use((req, res, next) => {
+  if (!req.path.startsWith("/api/")) return next();
+  const start = process.hrtime.bigint();
+  const writeHead = res.writeHead;
+  (res as any).writeHead = function (...args: any[]) {
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    if (!res.headersSent) res.setHeader("Server-Timing", `app;dur=${ms.toFixed(0)}`);
+    return (writeHead as any).apply(this, args);
+  };
+  res.on("finish", () => {
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    if (ms > 1500) console.warn(`[slow] ${req.method} ${req.path} ${res.statusCode} ${ms.toFixed(0)}ms`); // eslint-disable-line no-console
+  });
+  next();
+});
+
 // Layered JSON body limits — the express.json middleware is idempotent
 // (it no-ops when req.body is already parsed), so mounting bigger-limit
 // parsers on specific path prefixes before the small global default
