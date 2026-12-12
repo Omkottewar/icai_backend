@@ -1,3 +1,4 @@
+import { isBranchWide } from "../../auth/permissions.js";
 import { Router } from "express";
 import { aliasedTable, and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
@@ -36,12 +37,7 @@ export const approvalsAdminRouter = Router();
 approvalsAdminRouter.get("/", async (req: AuthedRequest, res, next) => {
   try {
     const perms = await loadUserPermissions(req.user!.id);
-    const isBranchLevel = perms.isAdmin
-      || perms.codes.has("branch_chairman")
-      || perms.codes.has("branch_vice_chairman")
-      || perms.codes.has("branch_secretary")
-      || perms.codes.has("branch_treasurer")
-      || perms.codes.has("branch_manager");
+    const isBranchLevel = isBranchWide(perms);
 
     const stageFilter = trim(req.query.stage);
     const statusFilter = trim(req.query.status);

@@ -8,6 +8,7 @@ import {
   fetchUserInfo,
   loginWithPassword,
   requestPasswordReset,
+  resendVerificationEmail,
   signupWithPassword,
 } from "../auth/auth0.js";
 import {
@@ -24,7 +25,7 @@ import {
 import { getPostLoginPath } from "../auth/landingPath.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
-import { loginLimiter, signupLimiter, forgotPasswordLimiter } from "../middleware/rateLimit.js";
+import { loginLimiter, signupLimiter, forgotPasswordLimiter, resendVerificationLimiter } from "../middleware/rateLimit.js";
 import { validatePassword } from "../auth/password.js";
 import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { db } from "../../db/client.js";
@@ -440,6 +441,28 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
 
 // â”€â”€â”€ POST /api/auth/forgot-password â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Always returns 200 to avoid leaking which emails are registered.
+// POST /api/auth/resend-verification — "Resend verification email" on the
+// sign-in page. Always returns 200 so it never reveals whether an email is
+// registered or already verified.
+authRouter.post("/resend-verification", resendVerificationLimiter, sameOrigin, async (req, res, next) => {
+  try {
+    const email = typeof req.body?.email === "string" ? req.body.email.trim() : "";
+    if (!email || !email.includes("@")) {
+      return res.status(400).json({ error: "missing_email", message: "Please enter your email." });
+    }
+    try {
+      await resendVerificationEmail(email);
+    } catch (e) {
+      // Usually means the Auth0 Management API isn't authorised yet
+      // (read:users + update:users). Logged for the admin; user sees ok.
+      console.warn("[auth] resend-verification failed:", e instanceof Error ? e.message : e); // eslint-disable-line no-console
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
+});
+
 authRouter.post("/forgot-password", forgotPasswordLimiter, sameOrigin, async (req, res, next) => {
   try {
     const { email } = req.body ?? {};

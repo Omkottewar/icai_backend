@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { accessForUser, accessVersion } from "../../lib/accessControl.js";
 import { and, asc, count, desc, eq, gt, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { aliasedTable } from "drizzle-orm";
 import { db } from "../../../db/client.js";
@@ -77,7 +78,7 @@ homeAdminRouter.get("/", async (req: AuthedRequest, res, next) => {
     const now = new Date();
 
     // Per-user response cache check (see HOME_CACHE above).
-    const codesKey = Array.from(perms.codes).sort().join("|");
+    const codesKey = Array.from(perms.codes).sort().join("|") + `#ac${accessVersion()}`;
     const cached = homeCacheGet(user.id, codesKey);
     if (cached) {
       // no-store is inherited from the admin router — don't override.
@@ -104,13 +105,24 @@ homeAdminRouter.get("/", async (req: AuthedRequest, res, next) => {
     const isAccountant  = perms.codes.has("accountant");
 
     let variant: string;
+    // Accountant: the bills desk home only while the Access control grid
+    // gives them Bills; otherwise the grid-driven staff console.
+    const accountantHasBills = isAccountant && !isTreasurer && !perms.isAdmin
+      ? (await accessForUser(req.user!.id)).bills !== "hidden"
+      : true;
     if (isWicasa)                                       variant = "wicasa";
-    else if (isAccountant && !isTreasurer)              variant = "accountant";
+    else if (isAccountant && !isTreasurer && accountantHasBills) variant = "accountant";
+    else if (isAccountant && !isTreasurer)              variant = "staff";
     else if (isTreasurer)                               variant = "treasurer";
     // Branch leadership outranks a committee chair: a Branch Chairman who
     // also chairs a committee should still get the chairman home.
     else if (isChairman || isVice || isSecretary)       variant = "chairman";
     else if (committeeChairOf.length > 0)               variant = "committee_chairman";
+    // MCM members, Branch / Office Assistants and the Branch In-charge
+    // (branch_manager): a home listing exactly the sections the Chairman /
+    // Admin have shared with their role in Access control.
+    else if (!perms.isAdmin
+      && ["mcm", "branch_assistant", "office_assistant", "branch_manager"].some((c) => perms.codes.has(c))) variant = "staff";
     else                                                variant = "sysadmin";
 
     // ─── Common: events pending approval (chairman / sysadmin) ──────────

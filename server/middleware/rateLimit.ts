@@ -37,6 +37,13 @@ export const forgotPasswordLimiter = rateLimit({
   limit: 3,
 });
 
+/** "Resend verification email" on the sign-in page — 3 per hour per IP. */
+export const resendVerificationLimiter = rateLimit({
+  ...baseOpts,
+  windowMs: hours(1),
+  limit: 3,
+});
+
 /**
  * Booking / registration write endpoints — 20 write attempts per 5 min per IP.
  * Legitimate students never hit this ceiling (booking is a one-time action per

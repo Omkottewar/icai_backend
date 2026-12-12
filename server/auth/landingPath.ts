@@ -22,6 +22,9 @@ const ADMIN_LANDING_ROLES = new Set([
   "committee_chairman",
   "accountant",
   "branch_manager",
+  // Branch office staff work in the admin console all day.
+  "branch_assistant",
+  "office_assistant",
 ]);
 
 /**

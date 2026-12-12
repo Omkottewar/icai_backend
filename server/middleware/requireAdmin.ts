@@ -1,21 +1,15 @@
 import type { Response, NextFunction } from "express";
 import { loadUserPermissions } from "../auth/permissions.js";
 import type { AuthedRequest } from "./requireUser.js";
+import { ADMIN_CONSOLE_ROLES } from "../lib/accessControl.js";
 
 // Roles that may enter the admin API. 'admin' is the catch-all (IT admin);
 // office bearers each have a focused home variant but still need to call the
 // same admin endpoints to load their dashboards. Kept in sync with the
 // frontend RequireAdmin gate AND backend/server/auth/landingPath.ts.
-const ADMIN_GATE_ROLES = new Set([
-  "admin",
-  "branch_chairman",
-  "branch_vice_chairman",
-  "branch_secretary",
-  "branch_treasurer",
-  "committee_chairman",
-  "accountant",
-  "branch_manager",
-]);
+// MCM members and branch staff enter too; what they see inside is set by
+// the Access control grid (lib/accessControl.ts).
+const ADMIN_GATE_ROLES = new Set(ADMIN_CONSOLE_ROLES);
 
 /**
  * Must run AFTER requireUser. Confirms the user holds at least one role from

@@ -1,3 +1,4 @@
+import { isBranchWide } from "../../auth/permissions.js";
 import { Router } from "express";
 import { and, asc, desc, eq, ilike, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getEventOptions, setEventOptions, type EventOptions } from "../../lib/eventOptions.js";
@@ -142,12 +143,7 @@ eventsAdminRouter.get("/", async (req: AuthedRequest, res, next) => {
 
     // Look up the requester's permissions to decide whether to scope.
     const perms = await (await import("../../auth/permissions.js")).loadUserPermissions(req.user!.id);
-    const isBranchLevel = perms.isAdmin
-      || perms.codes.has("branch_chairman")
-      || perms.codes.has("branch_vice_chairman")
-      || perms.codes.has("branch_secretary")
-      || perms.codes.has("branch_treasurer")
-      || perms.codes.has("branch_manager");
+    const isBranchLevel = isBranchWide(perms);
 
     const conds = [isNull(events.deleted_at)];
     if (status && STATUSES.includes(status as any)) conds.push(eq(events.status, status as any));
@@ -804,12 +800,7 @@ eventsAdminRouter.patch("/:id/series", canManageEvents, async (req, res, next) =
 eventsAdminRouter.get("/cancellation-requests", async (req: AuthedRequest, res, next) => {
   try {
     const perms = await (await import("../../auth/permissions.js")).loadUserPermissions(req.user!.id);
-    const isBranchLevel = perms.isAdmin
-      || perms.codes.has("branch_chairman")
-      || perms.codes.has("branch_vice_chairman")
-      || perms.codes.has("branch_secretary")
-      || perms.codes.has("branch_treasurer")
-      || perms.codes.has("branch_manager");
+    const isBranchLevel = isBranchWide(perms);
 
     const conds: any[] = [
       isNull(eventRegistrations.deleted_at),
@@ -862,11 +853,7 @@ eventsAdminRouter.get("/cancellation-requests", async (req: AuthedRequest, res, 
 async function canDecideCancellation(req: AuthedRequest, res: any, next: any) {
   try {
     const perms = await (await import("../../auth/permissions.js")).loadUserPermissions(req.user!.id);
-    const isBranchLevel = perms.isAdmin
-      || perms.codes.has("branch_chairman")
-      || perms.codes.has("branch_vice_chairman")
-      || perms.codes.has("branch_secretary")
-      || perms.codes.has("branch_manager");
+    const isBranchLevel = isBranchWide(perms, { includeTreasurer: false });
     if (isBranchLevel) return next();
     if (perms.committeeChairmanOf.length > 0) {
       const [row] = await db

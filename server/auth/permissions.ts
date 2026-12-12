@@ -83,3 +83,22 @@ export async function getCommitteesUserChairs(userId: string): Promise<string[]>
 export async function getActiveRoleCodes(userId: string): Promise<Set<string>> {
   return (await loadUserPermissions(userId)).codes;
 }
+
+/**
+ * Sees branch-wide data (all committees' events, approvals, cancellations)
+ * rather than only their own committee's. Office bearers and branch staff;
+ * an MCM member counts only when they don't chair a committee (a committee
+ * chairman stays scoped to their committee even though they are also MCM).
+ * Which SECTIONS they can open is decided separately by the Access control grid.
+ */
+export function isBranchWide(perms: UserPermissions, opts: { includeTreasurer?: boolean } = {}): boolean {
+  return perms.isAdmin
+    || perms.codes.has("branch_chairman")
+    || perms.codes.has("branch_vice_chairman")
+    || perms.codes.has("branch_secretary")
+    || perms.codes.has("branch_manager")
+    || (opts.includeTreasurer !== false && perms.codes.has("branch_treasurer"))
+    || perms.codes.has("branch_assistant")
+    || perms.codes.has("office_assistant")
+    || (perms.codes.has("mcm") && perms.committeeChairmanOf.length === 0);
+}

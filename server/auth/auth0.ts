@@ -154,6 +154,61 @@ export async function requestPasswordReset(email: string): Promise<void> {
   });
 }
 
+// ── Management API (resend verification email) ─────────────────────────
+// Needs a Machine-to-Machine app authorised for the Auth0 Management API
+// with the read:users + update:users scopes. Set AUTH0_MGMT_CLIENT_ID /
+// AUTH0_MGMT_CLIENT_SECRET; falls back to the main app's credentials if
+// that app has been authorised instead.
+let mgmtToken: { value: string; expiresAt: number } | null = null;
+
+async function getManagementToken(): Promise<string> {
+  if (mgmtToken && Date.now() < mgmtToken.expiresAt - 60_000) return mgmtToken.value;
+  const r = await fetch(`https://${domain()}/oauth/token`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      grant_type: "client_credentials",
+      client_id: process.env.AUTH0_MGMT_CLIENT_ID || clientId(),
+      client_secret: process.env.AUTH0_MGMT_CLIENT_SECRET || clientSecret(),
+      audience: `https://${domain()}/api/v2/`,
+    }),
+  });
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Auth0Error(r.status, j.error, j.error_description);
+  mgmtToken = { value: j.access_token, expiresAt: Date.now() + (j.expires_in ?? 3600) * 1000 };
+  return mgmtToken.value;
+}
+
+/**
+ * Send a fresh "Verify your email" email to every unverified email/password
+ * account with this address. Returns how many were sent (0 if the address
+ * is unknown or already verified — callers must not reveal which).
+ */
+export async function resendVerificationEmail(email: string): Promise<number> {
+  const token = await getManagementToken();
+  const auth = { authorization: `Bearer ${token}` };
+  const r = await fetch(`https://${domain()}/api/v2/users-by-email?email=${encodeURIComponent(email.toLowerCase())}`, { headers: auth });
+  const users: any = await r.json().catch(() => []);
+  if (!r.ok) throw new Auth0Error(r.status, users?.errorCode ?? users?.error, users?.message);
+  let sent = 0;
+  for (const u of Array.isArray(users) ? users : []) {
+    if (u.email_verified) continue;
+    const ident = (u.identities ?? []).find((i: any) => i.provider === "auth0");
+    if (!ident) continue; // social logins are verified by the provider
+    const jr = await fetch(`https://${domain()}/api/v2/jobs/verification-email`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ user_id: u.user_id, client_id: clientId() }),
+    });
+    if (!jr.ok) {
+      const jj: any = await jr.json().catch(() => ({}));
+      throw new Auth0Error(jr.status, jj.errorCode ?? jj.error, jj.message);
+    }
+    sent += 1;
+  }
+  return sent;
+}
+
 /** Resolve the access token to a user profile (sub, email, email_verified, name, picture). */
 export async function fetchUserInfo(accessToken: string): Promise<{
   sub: string;

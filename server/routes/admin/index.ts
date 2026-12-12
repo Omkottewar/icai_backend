@@ -53,6 +53,8 @@ import {
 } from "./studentSuggestions.js";
 import { jobCategoriesAdminRouter } from "./jobCategories.js";
 import { jobSubscribersAdminRouter } from "./jobSubscribers.js";
+import { accessControlAdminRouter } from "./accessControl.js";
+import { sectionAccessGate } from "../../lib/accessControl.js";
 
 export const adminRouter = Router();
 
@@ -87,22 +89,9 @@ const TREASURER      = ["branch_treasurer"];
 const ACCOUNTANT     = ["accountant"];
 
 const adminOnly        = requireRole([]);
-const treasurerOnly    = requireRole(TREASURER);
-const financeDesk      = requireRole([...TREASURER, ...ACCOUNTANT]);
-const financeOrLeaders = requireRole([...TREASURER, ...ACCOUNTANT, ...BRANCH_LEADERS]);
 const treasurerOrLeaders = requireRole([...TREASURER, ...BRANCH_LEADERS]);
-const leadersOnly      = requireRole(BRANCH_LEADERS);
 
 type Mw = (req: Request, res: Response, next: NextFunction) => unknown;
-/** Reads go through `readGate`, writes through `writeGate`. */
-function split(readGate: Mw | null, writeGate: Mw): Mw {
-  return (req, res, next) => {
-    const isRead = req.method === "GET" || req.method === "HEAD";
-    if (isRead) return readGate ? readGate(req, res, next) : next();
-    return writeGate(req, res, next);
-  };
-}
-
 // Users: the plain list (GET /users) feeds the speaker / filler pickers on
 // the Events and Checklist pages, so every office bearer may read it.
 // Everything else — details, CSV export, edits, role grants — is admin-only.
@@ -114,19 +103,19 @@ adminRouter.use(["/icai-directory", "/grievance-routes", "/jobs", "/job-categori
                  "/job-subscribers", "/notification-templates", "/audit-log", "/stats"], adminOnly as Mw);
 // Site: content blocks are edited by branch leadership; settings are admin-only.
 adminRouter.use("/site", (req, res, next) => {
-  if (req.method === "GET") return next();
-  if (req.path.startsWith("/settings")) return adminOnly(req as any, res, next);
-  return leadersOnly(req as any, res, next);
+  if (req.method !== "GET" && req.path.startsWith("/settings")) return adminOnly(req as any, res, next);
+  return next(); // content blocks: Access control grid (site_content)
 });
-// Finance.
-adminRouter.use(["/refunds", "/iut-transfers", "/cabf"], treasurerOnly as Mw);
-adminRouter.use(["/bills", "/payments"], financeDesk as Mw);
-adminRouter.use(["/vendors", "/expense-categories"], split(financeOrLeaders as Mw, financeDesk as Mw));
-adminRouter.use("/budgets", treasurerOrLeaders as Mw);
-adminRouter.use(["/reports", "/exports"], financeOrLeaders as Mw);
+// Treasurer analytics feeds the Treasurer / Chairman dashboards — not in the grid.
 adminRouter.use("/treasurer-analytics", treasurerOrLeaders as Mw);
-// Reading room: branch leadership runs it; the treasurer handles refunds.
-adminRouter.use("/reading-room", treasurerOrLeaders as Mw);
+
+// ─── Access control grid ─────────────────────────────────────────────────
+// Every configurable section (finance, programmes, content, …) is gated by
+// the Hidden / View / Edit grid the Branch Chairman and Admin manage at
+// /admin/access-control. Defaults reproduce the old per-area gates, so
+// nothing changes until the grid is edited. See lib/accessControl.ts.
+adminRouter.use("/access-control", accessControlAdminRouter);
+adminRouter.use(sectionAccessGate as Mw);
 
 adminRouter.use("/events", eventsAdminRouter);
 // Nested speakers CRUD — mounted separately (not inside eventsAdminRouter)
@@ -177,7 +166,7 @@ adminRouter.use("/reading-room", readingRoomAdminRouter);
 adminRouter.use("/insights", insightsAdminRouter);
 adminRouter.use("/cabf", cabfAdminRouter);
 // CABF contributions: treasurer manages; branch leaders can view and moderate.
-adminRouter.use("/cabf-contributions", treasurerOrLeaders as Mw, cabfContributionsAdminRouter);
+adminRouter.use("/cabf-contributions", cabfContributionsAdminRouter);
 adminRouter.use("/payments", paymentsAdminRouter);
 adminRouter.use("/icai-directory", icaiDirectoryAdminRouter);
 adminRouter.use("/student-suggestions", studentSuggestionsAdminRouter);
