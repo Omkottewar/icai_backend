@@ -16,7 +16,7 @@ import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, WebSocket } from "ws";
 import cookie from "cookie-parser"; // for the SESSION_COOKIE constant
-import { SESSION_COOKIE, getUserBySessionToken } from "../auth/jwt.js";
+import { SESSION_COOKIE, getUserBySessionToken, getUserByChatTicket } from "../auth/jwt.js";
 import { db } from "../../db/client.js";
 import { events } from "../../schema/index.js";
 import { and, eq, isNull } from "drizzle-orm";
@@ -26,7 +26,7 @@ import { canAccessEventChat } from "./eventChatAccess.js";
 
 void cookie; // silence the unused warning — kept for future signed-cookie support
 
-const WS_PATH_REGEX = /^\/ws\/events\/([0-9a-f-]{36})\/chat$/i;
+const WS_PATH_REGEX = /^\/ws\/events\/([0-9a-f-]{36})\/chat$/i; // matched against the path only (query holds ?ticket=)
 
 // Quick cookie parser — the ws upgrade gives us a raw header string. The
 // `cookie` package isn't strictly needed for a single named cookie.
@@ -49,16 +49,23 @@ export function attachEventChatSocket(server: HttpServer): void {
 
   server.on("upgrade", async (req, socket, head) => {
     const url = req.url || "";
-    const match = WS_PATH_REGEX.exec(url);
+    const qIdx = url.indexOf("?");
+    const path = qIdx >= 0 ? url.slice(0, qIdx) : url;
+    const query = new URLSearchParams(qIdx >= 0 ? url.slice(qIdx + 1) : "");
+    const match = WS_PATH_REGEX.exec(path);
     if (!match) return; // not for us — let other upgrade listeners (or none) handle it
     const eventId = match[1];
 
     try {
       // ── Auth ──────────────────────────────────────────────────────────
+      // Cookie when the page and API share a host (local dev); otherwise a
+      // short-lived ?ticket= from GET /api/events/:id/chat/ws-ticket (the
+      // live site connects straight to the API host — Vercel can't proxy WS).
+      const ticket = query.get("ticket");
       const token = parseSessionCookie(req.headers.cookie);
-      if (!token) return rejectUpgrade(socket, 401, "unauthenticated");
-
-      const user = await getUserBySessionToken(token);
+      const user = ticket
+        ? await getUserByChatTicket(ticket, eventId)
+        : token ? await getUserBySessionToken(token) : null;
       if (!user) return rejectUpgrade(socket, 401, "unauthenticated");
 
       // ── Event exists ──────────────────────────────────────────────────

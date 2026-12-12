@@ -39,6 +39,9 @@ export async function getUserBySessionToken(token: string) {
     return null;
   }
   if (!claims.sub) return null;
+  // Purpose-built tokens (e.g. chat_ws tickets) carry `typ` and are never
+  // valid as a login session.
+  if ((claims as any).typ) return null;
 
   const rows = await db
     .select()
@@ -52,6 +55,38 @@ export async function getUserBySessionToken(token: string) {
     )
     .limit(1);
 
+  return rows[0] ?? null;
+}
+
+// ── Event chat WebSocket tickets ─────────────────────────────────────────
+// The website (nagpur.icai.org) is served by Vercel, which can't forward
+// WebSocket connections, so the chat socket connects straight to the API
+// host. The session cookie doesn't travel there, so the page first asks
+// /api/events/:id/chat/ws-ticket (cookie-authenticated, through Vercel) for
+// this short-lived ticket and passes it as ?ticket=.
+const CHAT_TICKET_TTL_SECONDS = 120;
+
+export function signChatTicket(userId: string, eventId: string): string {
+  return jwt.sign({ typ: "chat_ws", ev: eventId }, getSecret(), {
+    subject: userId,
+    expiresIn: CHAT_TICKET_TTL_SECONDS,
+  });
+}
+
+/** Returns the live, active user for a valid ticket for THIS event, else null. */
+export async function getUserByChatTicket(ticket: string, eventId: string) {
+  let claims: any;
+  try {
+    claims = jwt.verify(ticket, getSecret());
+  } catch {
+    return null;
+  }
+  if (claims?.typ !== "chat_ws" || claims.ev !== eventId || !claims.sub) return null;
+  const rows = await db
+    .select()
+    .from(users)
+    .where(and(eq(users.id, claims.sub), isNull(users.deleted_at), eq(users.status, "active")))
+    .limit(1);
   return rows[0] ?? null;
 }
 

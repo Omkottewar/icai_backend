@@ -29,6 +29,7 @@ import {
   files, eventSpeakers,
 } from "../../schema/index.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
+import { signChatTicket } from "../auth/jwt.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { broadcast, roomSize } from "../lib/eventChatRooms.js";
 import { storage } from "../lib/storage.js";
@@ -331,6 +332,22 @@ async function isModerator(userId: string, eventId: string): Promise<boolean> {
 // counts) + the most recent N messages for the default ("general")
 // channel. The frontend uses this to render the shell + open the default
 // tab without follow-up round-trips.
+// GET /api/events/:id/chat/ws-ticket — short-lived pass for the live chat
+// socket. The website is on Vercel, which can't forward WebSockets, so the
+// browser connects straight to the API host (CHAT_WS_ORIGIN, default
+// wss://icai.fly.dev) where the session cookie isn't sent.
+eventChatRouter.get("/:id/chat/ws-ticket", requireUser, async (req: AuthedRequest, res, next) => {
+  try {
+    const eventId = need(trim(req.params.id), "Event ID");
+    await assertRegistered(req.user!.id, eventId);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ticket: signChatTicket(req.user!.id, eventId),
+      ws_origin: process.env.CHAT_WS_ORIGIN || "wss://icai.fly.dev",
+    });
+  } catch (err) { next(err); }
+});
+
 eventChatRouter.get("/:id/chat", requireUser, async (req: AuthedRequest, res, next) => {
   try {
     const eventId = need(trim(req.params.id), "Event ID");
