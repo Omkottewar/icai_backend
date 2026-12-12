@@ -33,6 +33,10 @@ type Deliver = (eventId: string, payload: unknown) => void;
 
 let pub: postgres.Sql | null = null;
 let ready = false;
+let status = "not started";
+
+// Shown on /api/health so you can check the bus without digging in logs.
+export function chatBusStatus(): string { return status; }
 let deliver: Deliver | null = null;
 const partial = new Map<string, { parts: string[]; got: number; at: number }>();
 
@@ -46,15 +50,18 @@ function busUrl(): string | null {
 export async function startEventChatBus(onRemote: Deliver): Promise<void> {
   deliver = onRemote;
   const url = busUrl();
-  if (!url) return;
+  if (!url) { status = "off: no database URL"; return; }
+  status = "connecting";
   try {
-    const listener = postgres(url, { max: 1, prepare: false, connect_timeout: 10, idle_timeout: 0 });
-    pub = postgres(url, { max: 1, prepare: false, connect_timeout: 10, idle_timeout: 0 });
-    await listener.listen(CHANNEL, onNotify, () => { ready = true; });
+    const listener = postgres(url, { max: 1, prepare: false, connect_timeout: 10, idle_timeout: 0, onnotice: () => {} });
+    pub = postgres(url, { max: 1, prepare: false, connect_timeout: 10, idle_timeout: 0, onnotice: () => {} });
+    await listener.listen(CHANNEL, onNotify, () => { ready = true; status = "on"; });
+    status = "on";
     // eslint-disable-next-line no-console
     console.log(`[chat-bus] cross-machine chat delivery on (instance ${INSTANCE.slice(0, 8)})`);
   } catch (err) {
     ready = false;
+    status = "failed (see [chat-bus] in logs)"; // public endpoint — keep DB details out
     // eslint-disable-next-line no-console
     console.warn("[chat-bus] could not start — chat will only reach users on this machine:", (err as Error).message);
   }

@@ -37,6 +37,7 @@ import { siteRouter } from "./routes/site.js";
 import { announcementsRouter } from "./routes/announcements.js";
 import { employerRouter } from "./routes/employer.js";
 import { attachEventChatSocket } from "./lib/eventChatSocket.js";
+import { chatBusStatus } from "./lib/eventChatBus.js";
 import { startEscalationCron } from "./lib/escalations.js";
 import { startPragyaanIngestCron } from "./lib/pragyaan/scheduler.js";
 import { roomsRouter } from "./routes/rooms.js";
@@ -219,7 +220,7 @@ app.use("/api/payments", paymentsRouter);
 app.use("/api/admin", adminRouter);
 
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, ts: new Date().toISOString() });
+  res.json({ ok: true, ts: new Date().toISOString(), chat_bus: chatBusStatus() });
 });
 
 // ─── Frontend SPA fallback ────────────────────────────────────────────────

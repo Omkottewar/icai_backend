@@ -30,6 +30,9 @@ const queryClient = postgres(url, {
   prepare: false, // Supabase transaction pooler does not support prepared statements
   idle_timeout: 20,
   connect_timeout: 10,
+  // Hide Postgres NOTICEs ("already exists, skipping" from the startup
+  // IF NOT EXISTS checks) — they flooded the Fly logs. Errors still show.
+  onnotice: () => {},
   connection: {
     statement_timeout: 15000,
   },
