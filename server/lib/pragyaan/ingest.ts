@@ -494,6 +494,9 @@ export async function buildPublicDocs(): Promise<PublicDoc[]> {
         starts_at: events.starts_at,
         ends_at: events.ends_at,
         cpe_hours: events.cpe_hours,
+        fee_paise: events.fee_paise,
+        gst_applicable: events.gst_applicable,
+        gst_percent: events.gst_percent,
         program_type: events.program_type,
         highlights: events.highlights,
         committee_name: committees.name,
@@ -507,8 +510,24 @@ export async function buildPublicDocs(): Promise<PublicDoc[]> {
       if (r.committee_name) parts.push(`Organised by: ${r.committee_name}`);
       if (r.program_type) parts.push(`Type: ${r.program_type}`);
       parts.push(`Audience: ${r.audience}; Mode: ${r.mode}`);
-      if (r.starts_at) parts.push(`Starts: ${new Date(r.starts_at).toISOString()}`);
-      if (r.ends_at) parts.push(`Ends: ${new Date(r.ends_at).toISOString()}`);
+      // India time, in words — ISO/UTC timestamps made the assistant quote
+      // times 5½ hours early (e.g. a 5 PM meet as 11:30 AM).
+      const ist = (d: Date | string) => new Date(d).toLocaleString("en-IN", {
+        timeZone: "Asia/Kolkata", weekday: "short", day: "numeric", month: "short", year: "numeric",
+        hour: "numeric", minute: "2-digit", hour12: true,
+      });
+      if (r.starts_at) parts.push(`Starts: ${ist(r.starts_at)} IST`);
+      if (r.ends_at) parts.push(`Ends: ${ist(r.ends_at)} IST`);
+      const fee = Number(r.fee_paise ?? 0) / 100;
+      if (fee > 0) {
+        const gstPct = r.gst_applicable ? Number(r.gst_percent ?? 0) : 0;
+        const total = Math.round(fee * (1 + gstPct / 100));
+        parts.push(gstPct > 0
+          ? `Registration fee: ₹${fee.toLocaleString("en-IN")} + ${gstPct}% GST = ₹${total.toLocaleString("en-IN")} per seat`
+          : `Registration fee: ₹${fee.toLocaleString("en-IN")} per seat`);
+      } else {
+        parts.push("Registration fee: Free");
+      }
       if (r.venue) parts.push(`Venue: ${r.venue}`);
       if (r.online_url) parts.push(`Online: ${r.online_url}`);
       if (r.cpe_hours && Number(r.cpe_hours) > 0) parts.push(`CPE hours: ${r.cpe_hours}`);
@@ -522,7 +541,7 @@ export async function buildPublicDocs(): Promise<PublicDoc[]> {
         originKind: "event",
         originId: r.id,
         sourceType: "event_material",
-        url: `/events/${r.slug}`,
+        url: `/events?event=${encodeURIComponent(r.slug)}`,
       });
     }
   }

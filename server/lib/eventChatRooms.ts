@@ -8,12 +8,11 @@
 // Memory only — surviving a restart is not required: clients reconnect
 // and re-fetch the last N messages over REST on reload.
 //
-// Caveat: this is a single-process room manager. Scaling to multiple
-// node instances (PM2 cluster, multiple regions) needs Redis pub/sub
-// in front of this — see PENDING_ITEMS.md "Tier 2 chat hardening" for
-// the deferred follow-up.
+// Multiple machines: broadcast() also publishes through eventChatBus
+// (Postgres LISTEN/NOTIFY) so users on other Fly machines get the frame.
 
 import type { WebSocket } from "ws";
+import { publishEventChat } from "./eventChatBus.js";
 
 type EventId = string;
 interface Member { ws: WebSocket; userId: string; }
@@ -48,7 +47,17 @@ export function leaveRoom(eventId: EventId, ws: WebSocket): void {
   if (room.size === 0) ROOMS.delete(eventId);
 }
 
+// Deliver to this machine's sockets AND (via eventChatBus) to every other
+// machine's sockets. Presence frames stay local — each machine only knows
+// its own count, so forwarding them would make the "online" pill jump.
 export function broadcast(eventId: EventId, payload: unknown): void {
+  const type = (payload as { type?: string } | null)?.type;
+  if (type !== "presence" && type !== "hello") publishEventChat(eventId, payload);
+  broadcastLocal(eventId, payload);
+}
+
+// Local-only delivery — also used for frames arriving from other machines.
+export function broadcastLocal(eventId: EventId, payload: unknown): void {
   const room = ROOMS.get(eventId);
   if (!room) return;
   const text = JSON.stringify(payload);

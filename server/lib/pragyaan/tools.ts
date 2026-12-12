@@ -37,6 +37,15 @@ import {
 } from "../../../schema/index.js";
 import type { KbScope } from "./scope.js";
 
+// "₹750 + 18% GST = ₹885 per seat" — what members actually pay.
+function feeLabel(feePaise: number, gst: boolean | null, gstPercent: string | number | null): string {
+  const fee = Number(feePaise ?? 0) / 100;
+  if (!(fee > 0)) return "Free";
+  const pct = gst ? Number(gstPercent ?? 0) : 0;
+  if (!(pct > 0)) return `₹${fee.toLocaleString("en-IN")} per seat`;
+  return `₹${fee.toLocaleString("en-IN")} + ${pct}% GST = ₹${Math.round(fee * (1 + pct / 100)).toLocaleString("en-IN")} per seat`;
+}
+
 export interface ToolContext {
   userId: string | null;
   scopes: Set<KbScope>;
@@ -119,6 +128,8 @@ const list_upcoming_events: ToolDef = {
         mode: events.mode,
         cpe_hours: events.cpe_hours,
         fee_paise: events.fee_paise,
+        gst_applicable: events.gst_applicable,
+        gst_percent: events.gst_percent,
         audience: events.audience,
         capacity: events.capacity,
         registered_count: events.registered_count,
@@ -141,6 +152,7 @@ const list_upcoming_events: ToolDef = {
         mode: r.mode,
         cpe_hours: r.cpe_hours,
         fee_inr: r.fee_paise / 100,
+      fee_label: feeLabel(r.fee_paise, r.gst_applicable, r.gst_percent),
         audience: r.audience,
         committee: r.committee_name,
         seats_available: r.capacity != null ? r.capacity - r.registered_count : null,
@@ -180,6 +192,8 @@ const lookup_event: ToolDef = {
         mode: events.mode,
         cpe_hours: events.cpe_hours,
         fee_paise: events.fee_paise,
+        gst_applicable: events.gst_applicable,
+        gst_percent: events.gst_percent,
         audience: events.audience,
         capacity: events.capacity,
         registered_count: events.registered_count,
@@ -197,9 +211,10 @@ const lookup_event: ToolDef = {
       starts: fmtDate(row.starts_at),
       ends: fmtDate(row.ends_at),
       fee_inr: row.fee_paise / 100,
+      fee_label: feeLabel(row.fee_paise, row.gst_applicable, row.gst_percent),
       seats_available: row.capacity != null ? row.capacity - row.registered_count : null,
       // The link the assistant should suggest if the user wants to act.
-      detail_url: `/events/${row.slug}`,
+      detail_url: `/events?event=${encodeURIComponent(row.slug)}`,
     };
   },
 };

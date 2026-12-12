@@ -18,9 +18,11 @@ import { WebSocketServer, WebSocket } from "ws";
 import cookie from "cookie-parser"; // for the SESSION_COOKIE constant
 import { SESSION_COOKIE, getUserBySessionToken } from "../auth/jwt.js";
 import { db } from "../../db/client.js";
-import { events, eventRegistrations } from "../../schema/index.js";
+import { events } from "../../schema/index.js";
 import { and, eq, isNull } from "drizzle-orm";
-import { joinRoom, leaveRoom, roomSize, broadcast } from "./eventChatRooms.js";
+import { joinRoom, leaveRoom, roomSize, broadcast, broadcastLocal } from "./eventChatRooms.js";
+import { startEventChatBus } from "./eventChatBus.js";
+import { canAccessEventChat } from "./eventChatAccess.js";
 
 void cookie; // silence the unused warning — kept for future signed-cookie support
 
@@ -41,6 +43,9 @@ export function attachEventChatSocket(server: HttpServer): void {
   // noServer: true means *we* own the upgrade handshake — needed so we can
   // run auth + reject before completing it.
   const wss = new WebSocketServer({ noServer: true });
+
+  // Frames from other machines → this machine's sockets.
+  void startEventChatBus((eventId, payload) => broadcastLocal(eventId, payload));
 
   server.on("upgrade", async (req, socket, head) => {
     const url = req.url || "";
@@ -65,16 +70,8 @@ export function attachEventChatSocket(server: HttpServer): void {
       if (!event) return rejectUpgrade(socket, 404, "event_not_found");
 
       // ── Registration gate ─────────────────────────────────────────────
-      const [reg] = await db
-        .select({ id: eventRegistrations.id })
-        .from(eventRegistrations)
-        .where(and(
-          eq(eventRegistrations.event_id, eventId),
-          eq(eventRegistrations.user_id, user.id),
-          isNull(eventRegistrations.deleted_at),
-        ))
-        .limit(1);
-      if (!reg) return rejectUpgrade(socket, 403, "not_registered");
+      // Registered attendees, speakers and moderators (eventChatAccess).
+      if (!(await canAccessEventChat(user.id, eventId))) return rejectUpgrade(socket, 403, "not_registered");
 
       // ── Complete the WS handshake ─────────────────────────────────────
       wss.handleUpgrade(req as IncomingMessage, socket as Duplex, head, (ws) => {

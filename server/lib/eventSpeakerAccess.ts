@@ -118,7 +118,7 @@ async function sendSpeakerInvite(
 ) {
   const app = process.env.APP_URL ?? "";
   const loginUrl = `${app}/login`;
-  const chatUrl = `${app}/events/${event.slug}?chat=1`;
+  const chatUrl = `${app}/events?event=${encodeURIComponent(event.slug)}&chat=1`;
   const when = event.starts_at.toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Kolkata" });
   const where = event.venue ? ` (${event.venue})` : "";
   const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));

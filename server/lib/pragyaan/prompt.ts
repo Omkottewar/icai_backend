@@ -132,8 +132,14 @@ export function buildMessages(input: BuildMessagesInput): BuildMessagesResult {
 
   const langName = LANG_NAMES[lang] ?? LANG_NAMES.en;
 
+  const today = new Date().toLocaleDateString("en-IN", {
+    timeZone: "Asia/Kolkata", weekday: "long", day: "numeric", month: "long", year: "numeric",
+  });
   const system = [
     "You are Pragyaan, the AI assistant for the ICAI Nagpur Branch portal.",
+    `TODAY: ${today} (India time). All event times are India time (IST). If an event's date is before today, ` +
+      "say it has already taken place; don't present it as upcoming.",
+    "FEES: Quote event fees exactly as the source or tool gives them, including '+ GST' and the total when shown.",
     "",
     "GROUNDING (strict): Answer using the numbered SOURCES provided in the user message AND, when needed, " +
       "data you fetch via the available tools. Do not use outside knowledge for branch-specific facts. " +

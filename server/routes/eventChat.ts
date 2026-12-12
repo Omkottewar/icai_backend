@@ -41,6 +41,7 @@ import {
   assertQuotaAvailable, incrementQuotaUsage,
   resolveRoleBadgesFor,
 } from "../lib/eventChatHelpers.js";
+import { canAccessEventChat } from "../lib/eventChatAccess.js";
 
 export const eventChatRouter = Router();
 
@@ -58,17 +59,14 @@ const ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024; // 8 MB
 
 // ─── Auth helpers ───────────────────────────────────────────────────────
 
+// Registered attendees, the event's speakers and moderators (admin /
+// branch chairman / the event committee's chairman) — see eventChatAccess.
+// Speakers could post before but not open the chat, so the chat never
+// loaded for them unless they had also booked a seat.
 async function assertRegistered(userId: string, eventId: string): Promise<void> {
-  const [reg] = await db
-    .select({ id: eventRegistrations.id })
-    .from(eventRegistrations)
-    .where(and(
-      eq(eventRegistrations.user_id, userId),
-      eq(eventRegistrations.event_id, eventId),
-      isNull(eventRegistrations.deleted_at),
-    ))
-    .limit(1);
-  if (!reg) throw new ApiError(403, "Only registered attendees can use this chat");
+  if (!(await canAccessEventChat(userId, eventId))) {
+    throw new ApiError(403, "Only registered attendees can use this chat");
+  }
 }
 
 // Moderator = branch chairman / admin / chairman of the event's committee.
