@@ -148,3 +148,26 @@ export async function settleVenueBookingPaidOnline(onlinePaymentId: string): Pro
     updated_at: new Date(),
   }).where(inArray(payments.id, ids));
 }
+
+// Record a "pay at venue" amount as received at the event — shared by the
+// Payments page (POST /admin/payments/:id/collect) and the event-day
+// Registrations page (POST /admin/registrations/:id/collect).
+// One payment row covers every seat of that booking.
+export const COLLECT_MODES = ["cash", "upi", "card", "cheque"] as const;
+
+export async function collectVenuePayment(paymentId: string, mode: string, reference: string | null, byUserId: string) {
+  if (!(COLLECT_MODES as readonly string[]).includes(mode)) throw new ApiError(400, "Choose how the amount was paid: cash, UPI, card or cheque.");
+  const [payment] = await db.select().from(payments).where(eq(payments.id, paymentId)).limit(1);
+  if (!payment) throw new ApiError(404, "Payment not found");
+  if (payment.provider !== "pay_at_venue") throw new ApiError(400, "Only pay-at-venue payments can be marked as collected.");
+  if (payment.status !== "pending") throw new ApiError(400, payment.status === "success" ? "Already collected." : `This payment is already '${payment.status}'.`);
+  const [row] = await db.update(payments).set({
+    status: "success",
+    verified_by: byUserId,
+    verified_at: new Date(),
+    metadata: { ...(payment.metadata as Record<string, unknown> ?? {}), collected_mode: mode, collected_reference: reference },
+    updated_at: new Date(),
+  }).where(and(eq(payments.id, paymentId), eq(payments.status, "pending"))).returning();
+  if (!row) throw new ApiError(409, "This payment was just updated. Refresh and try again.");
+  return row;
+}

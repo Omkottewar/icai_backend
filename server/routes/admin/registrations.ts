@@ -1,7 +1,10 @@
 import { Router } from "express";
 import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
-import { eventRegistrations, events, users, committees } from "../../../schema/index.js";
+import { eventRegistrations, events, users, committees, payments } from "../../../schema/index.js";
+import type { AuthedRequest } from "../../middleware/requireUser.js";
+import { collectVenuePayment } from "../../lib/payAtVenue.js";
+import { logAudit } from "../../lib/audit.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
 import { notTestUser } from "../../lib/testAccounts.js";
@@ -21,6 +24,37 @@ const memberTypeSql = sql<string>`CASE
   ELSE 'other' END`;
 const MODES    = ["in_person", "online", "hybrid"] as const;
 
+// ─── Payment status per attendee (event-day desk) ─────────────────────────
+// Every seat links to the payment that covered it (event_registrations.payment_id);
+// one payment can cover several seats in a group booking.
+//   paid_online     — paid through the gateway / UPI and confirmed
+//   venue_due       — "Pay at venue": amount still to collect at the desk
+//   venue_collected — "Pay at venue": collected (mode in collected_mode)
+//   verifying       — UPI reference submitted, awaiting the treasurer's check
+//   refunded        — refunded (fully or partly)
+//   free            — free event, nothing to pay
+//   no_record       — paid event but no payment linked (e.g. added by an admin)
+//   unpaid          — payment started but not completed
+const PAYMENT_STATES = ["paid_online", "venue_due", "venue_collected", "verifying", "refunded", "free", "no_record", "unpaid"] as const;
+const paymentStateSql = sql<string>`CASE
+  WHEN ${payments.id} IS NULL THEN CASE WHEN COALESCE(${events.fee_paise}, 0) = 0 THEN 'free' ELSE 'no_record' END
+  WHEN ${payments.provider} = 'pay_at_venue' AND ${payments.status} = 'pending' THEN 'venue_due'
+  WHEN ${payments.provider} = 'pay_at_venue' AND ${payments.status} = 'success' THEN 'venue_collected'
+  WHEN ${payments.status} = 'success' THEN 'paid_online'
+  WHEN ${payments.status} = 'pending_verification' THEN 'verifying'
+  WHEN ${payments.status} IN ('refunded', 'partially_refunded') THEN 'refunded'
+  WHEN ${payments.amount_paise} = 0 THEN 'free'
+  ELSE 'unpaid' END`;
+const bookingSeatsSql = sql<number>`(SELECT count(*)::int FROM event_registrations er2 WHERE er2.payment_id = ${payments.id} AND er2.deleted_at IS NULL)`;
+// This attendee's share of the booking amount, in paise.
+const seatAmountSql = sql<number>`CASE WHEN ${payments.id} IS NULL THEN 0 ELSE COALESCE(
+  NULLIF(${payments.metadata} -> 'seat_prices' ->> (${eventRegistrations.user_id}::text), '')::numeric::int,
+  NULLIF(${payments.metadata} ->> 'per_seat_paise', '')::numeric::int,
+  ${payments.amount_paise} / GREATEST(1, ${bookingSeatsSql})
+) END`;
+const bookedByNameSql = sql<string | null>`(SELECT u2.name FROM users u2 WHERE u2.id = ${eventRegistrations.booked_by_user_id})`;
+const collectedModeSql = sql<string | null>`(${payments.metadata} ->> 'collected_mode')`;
+
 // Shared filter builder — used by the list and CSV export endpoints so
 // filters stay in sync. `event_ids` (comma-separated) is the multi-event
 // variant used for combined exports; single `event_id` is kept for
@@ -38,6 +72,7 @@ function buildRegistrationFilters(query: Record<string, unknown>) {
   const toDate       = trim(query.to);
   const when         = trim(query.when);                // 'upcoming' | 'past'
   const member_type  = trim(query.member_type);         // 'member' | 'non_member' | 'mrn_unverified'
+  const payment      = trim(query.payment);             // one of PAYMENT_STATES
 
   // Seats held by test accounts (users.is_test) are left out.
   const conds: any[] = [isNull(eventRegistrations.deleted_at), notTestUser(eventRegistrations.user_id)];
@@ -59,8 +94,11 @@ function buildRegistrationFilters(query: Record<string, unknown>) {
   if (q) conds.push(or(
     ilike(users.name,  `%${q}%`),
     ilike(users.email, `%${q}%`),
+    ilike(users.phone, `%${q}%`),
     ilike(events.title, `%${q}%`),
+    sql`${mrnSql} ILIKE ${"%" + q + "%"}`,
   )!);
+  if (payment && (PAYMENT_STATES as readonly string[]).includes(payment)) conds.push(sql`${paymentStateSql} = ${payment}`);
   if (attended === "yes") conds.push(sql`${eventRegistrations.attended_at} IS NOT NULL`);
   else if (attended === "no") conds.push(sql`${eventRegistrations.attended_at} IS NULL`);
   if (fromDate) conds.push(sql`${events.starts_at} >= ${fromDate}::timestamptz`);
@@ -131,11 +169,20 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
         status: eventRegistrations.status,
         registered_at: eventRegistrations.registered_at,
         attended_at: eventRegistrations.attended_at,
+        user_phone: users.phone,
+        payment_id: eventRegistrations.payment_id,
+        payment_state: paymentStateSql,
+        seat_amount_paise: seatAmountSql,
+        booking_amount_paise: payments.amount_paise,
+        booking_seats: bookingSeatsSql,
+        booked_by_name: bookedByNameSql,
+        collected_mode: collectedModeSql,
       })
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
       .leftJoin(committees, eq(committees.id, events.committee_id))
       .leftJoin(users, eq(users.id, eventRegistrations.user_id))
+      .leftJoin(payments, eq(payments.id, eventRegistrations.payment_id))
       .where(and(...conds))
       .orderBy(orderExpr)
       .limit(pageSize)
@@ -146,6 +193,7 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
       .leftJoin(users, eq(users.id, eventRegistrations.user_id))
+      .leftJoin(payments, eq(payments.id, eventRegistrations.payment_id))
       .where(and(...conds));
 
     res.json({ rows, total, page, pageSize });
@@ -201,22 +249,29 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         status:               eventRegistrations.status,
         registered_at:        eventRegistrations.registered_at,
         attended_at:          eventRegistrations.attended_at,
+        user_phone:           users.phone,
+        payment_state:        paymentStateSql,
+        seat_amount_paise:    seatAmountSql,
+        booked_by_name:       bookedByNameSql,
+        collected_mode:       collectedModeSql,
       })
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
       .leftJoin(committees, eq(committees.id, events.committee_id))
       .leftJoin(users, eq(users.id, eventRegistrations.user_id))
+      .leftJoin(payments, eq(payments.id, eventRegistrations.payment_id))
       .where(and(...conds))
       .orderBy(desc(events.starts_at), desc(eventRegistrations.registered_at))
       .limit(20_000);
 
     const csv = buildCsv(
-      ["User", "Email", "Member / Non-member", "MRN", "MRN check", "Event", "Event date", "Committee", "Venue", "Mode",
-       "Status", "Registered at", "Attended at"],
+      ["User", "Email", "Mobile", "Member / Non-member", "MRN", "MRN check", "Event", "Event date", "Committee", "Venue", "Mode",
+       "Status", "Registered at", "Attended at", "Payment", "Amount (Rs)", "Collected via", "Booked by"],
       rows,
       (r) => [
         r.user_name,
         r.user_email,
+        r.user_phone ?? "",
         r.member_type === "member" ? "Member" : r.member_type === "non_member" ? "Non-member" : "",
         r.mrn ?? "",
         r.member_type === "member" && r.mrn_in_directory === false ? "Not in ICAI list — please verify" : "",
@@ -228,10 +283,93 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         r.status,
         r.registered_at,
         r.attended_at,
+        PAYMENT_LABEL[r.payment_state] ?? r.payment_state,
+        r.seat_amount_paise ? (Number(r.seat_amount_paise) / 100).toFixed(2) : "",
+        r.collected_mode ? String(r.collected_mode).toUpperCase() : "",
+        r.booked_by_name ?? "",
       ],
     );
 
     sendCsv(res, "registrations", csv);
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+const PAYMENT_LABEL: Record<string, string> = {
+  paid_online: "Paid online", venue_due: "Pay at venue - due", venue_collected: "Collected at venue",
+  verifying: "Verification pending", refunded: "Refunded", free: "Free", no_record: "No payment record", unpaid: "Not paid",
+};
+
+// ─── GET /api/admin/registrations/_summary?event_id= ─────────────────────
+// Event-day numbers for the desk: registered / attended, and money —
+// paid online, still due at the venue, collected at the venue (cash / UPI).
+registrationsAdminRouter.get("/_summary", async (req, res, next) => {
+  try {
+    const eventId = need(trim(req.query.event_id), "Event ID");
+    const rows = await db.select({
+      status: eventRegistrations.status,
+      state: paymentStateSql,
+      mode: collectedModeSql,
+      n: sql<number>`count(*)::int`,
+      paise: sql<number>`COALESCE(sum(${seatAmountSql}), 0)::bigint`,
+    })
+      .from(eventRegistrations)
+      .leftJoin(events, eq(events.id, eventRegistrations.event_id))
+      .leftJoin(payments, eq(payments.id, eventRegistrations.payment_id))
+      .where(and(
+        eq(eventRegistrations.event_id, eventId),
+        isNull(eventRegistrations.deleted_at),
+        notTestUser(eventRegistrations.user_id),
+      ))
+      .groupBy(eventRegistrations.status, sql`2`, sql`3`);
+
+    const out = {
+      registered: 0, attended: 0, waitlisted: 0, cancelled: 0, no_show: 0,
+      payment: Object.fromEntries(PAYMENT_STATES.map((k) => [k, { count: 0, paise: 0 }])) as Record<string, { count: number; paise: number }>,
+      collected_by_mode: {} as Record<string, { count: number; paise: number }>,
+    };
+    for (const r of rows) {
+      const n = Number(r.n), p = Number(r.paise);
+      if (r.status === "registered" || r.status === "attended") out.registered += n;
+      if (r.status === "attended") out.attended += n;
+      if (r.status === "waitlisted") out.waitlisted += n;
+      if (r.status === "cancelled") out.cancelled += n;
+      if (r.status === "no_show") out.no_show += n;
+      if (r.status !== "registered" && r.status !== "attended") continue; // money views cover confirmed seats only
+      const bucket = out.payment[r.state] ?? (out.payment[r.state] = { count: 0, paise: 0 });
+      bucket.count += n; bucket.paise += p;
+      if (r.state === "venue_collected") {
+        const m = r.mode || "other";
+        const mb = out.collected_by_mode[m] ?? (out.collected_by_mode[m] = { count: 0, paise: 0 });
+        mb.count += n; mb.paise += p;
+      }
+    }
+    res.json(out);
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── POST /api/admin/registrations/:id/collect ───────────────────────────
+// Desk staff record a "Pay at venue" amount as received. Body: { mode: 'cash' | 'upi' }.
+// Covers every seat of that booking (one payment). Needs Edit on Registrations
+// in Access control. Logged in the audit trail.
+registrationsAdminRouter.post("/:id/collect", async (req: AuthedRequest, res, next) => {
+  try {
+    const id = trim(req.params.id);
+    const mode = trim(req.body?.mode).toLowerCase();
+    if (!["cash", "upi"].includes(mode)) throw new ApiError(400, "Choose how it was paid: Cash or UPI.");
+    const [reg] = await db.select({ id: eventRegistrations.id, payment_id: eventRegistrations.payment_id, event_id: eventRegistrations.event_id })
+      .from(eventRegistrations).where(and(eq(eventRegistrations.id, id), isNull(eventRegistrations.deleted_at))).limit(1);
+    if (!reg) throw new ApiError(404, "Registration not found");
+    if (!reg.payment_id) throw new ApiError(400, "This seat has no payment to collect.");
+    const payment = await collectVenuePayment(reg.payment_id, mode, null, req.user!.id);
+    const seats = await db.select({ id: eventRegistrations.id }).from(eventRegistrations)
+      .where(and(eq(eventRegistrations.payment_id, reg.payment_id), isNull(eventRegistrations.deleted_at)));
+    await logAudit({
+      entity_type: "payment", entity_id: payment.id, action: "venue_collected",
+      actor: { user_id: req.user!.id, ip: req.ip },
+      after: { mode, amount_paise: payment.amount_paise, seats: seats.length, event_id: reg.event_id },
+      note: `Collected Rs ${(payment.amount_paise / 100).toFixed(2)} at venue by ${mode.toUpperCase()} (${seats.length} seat${seats.length === 1 ? "" : "s"})`,
+    });
+    res.json({ ok: true, amount_paise: payment.amount_paise, seats: seats.length, mode });
   } catch (err) { handleApiError(err, res, next); }
 });
 
