@@ -1,7 +1,8 @@
 // CA Benevolent Fund — online contributions and the public contributors list.
 //
 // Public (mounted at /api/cabf-contributions):
-//   POST /start   { name, email, phone?, mrn?, amount_rupees, show_publicly }
+//   POST /start   { name, email, phone?, mrn?, amount_rupees, visibility }
+//                 visibility: 'full' (name + amount) | 'name' (name only) | 'none'
 //                 → creates a pending contribution + SabPaisa payment, returns
 //                   the checkout payload. Signed-in or not.
 //   GET  /list    paid contributions the contributor agreed to show
@@ -10,7 +11,8 @@
 // Admin (mounted at /api/admin/cabf-contributions, treasurer + branch leaders):
 //   GET   /           every contribution (any status), filters
 //   POST  /           record a contribution received offline (cheque, cash…)
-//   PATCH /:id        hide / show on the public list, fix name
+//   PATCH /:id        edit details, consent, hide / show on the public list
+//   DELETE /:id       remove an offline entry or an unpaid online one
 //
 // Payment success is handled in lib/payments/confirm.ts (purpose
 // 'cabf_donation', ref_type 'cabf_contribution').
@@ -51,8 +53,27 @@ export function ensureCabfContributions(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS "cabf_contributions_public_idx"
       ON "cabf_contributions" ("status", "paid_at" DESC);
+    -- Consent detail: name only vs name + amount, and how/when it was given.
+    ALTER TABLE "cabf_contributions" ADD COLUMN IF NOT EXISTS "show_amount" boolean NOT NULL DEFAULT true;
+    ALTER TABLE "cabf_contributions" ADD COLUMN IF NOT EXISTS "consent_method" text;
+    ALTER TABLE "cabf_contributions" ADD COLUMN IF NOT EXISTS "consent_at" timestamptz;
   `)).then(() => undefined).catch((e) => { ready = null; throw e; });
   return ready;
+}
+
+type Visibility = "full" | "name" | "none";
+const CONSENT_METHODS = ["online", "written", "email", "verbal"] as const;
+
+/** 'full' | 'name' | 'none' from the body; falls back to the old show_publicly flag. */
+function readVisibility(body: any, required: boolean): Visibility | null {
+  const v = trim(body?.visibility);
+  if (v === "full" || v === "name" || v === "none") return v;
+  if (typeof body?.show_publicly === "boolean") return body.show_publicly ? "full" : "none";
+  if (required) throw new ApiError(400, "Choose whether your name can be shown on the contributors list");
+  return null;
+}
+function visibilityCols(v: Visibility) {
+  return { show_publicly: v !== "none", show_amount: v === "full" };
 }
 
 function readContributor(body: any) {
@@ -65,7 +86,7 @@ function readContributor(body: any) {
   if (!Number.isFinite(rupees) || rupees < MIN_RUPEES || rupees > MAX_RUPEES) {
     throw new ApiError(400, `Amount must be between ₹${MIN_RUPEES} and ₹${MAX_RUPEES.toLocaleString("en-IN")}`);
   }
-  return { name, email, phone, mrn, amount_paise: Math.round(rupees * 100), show_publicly: body?.show_publicly !== false };
+  return { name, email, phone, mrn, amount_paise: Math.round(rupees * 100) };
 }
 
 // ─── Public ────────────────────────────────────────────────────────────────
@@ -78,10 +99,12 @@ cabfContributionsRouter.post("/start", bookingWriteLimiter, optionalUser, async 
   try {
     const c = readContributor(req.body);
     if (!c.email) throw new ApiError(400, "Email is required for the receipt");
+    const v = visibilityCols(readVisibility(req.body, true)!);
 
     const [row] = (await db.execute(sql`
-      INSERT INTO cabf_contributions (user_id, name, email, phone, mrn, amount_paise, show_publicly)
-      VALUES (${req.user?.id ?? null}, ${c.name}, ${c.email}, ${c.phone}, ${c.mrn}, ${c.amount_paise}, ${c.show_publicly})
+      INSERT INTO cabf_contributions (user_id, name, email, phone, mrn, amount_paise, show_publicly, show_amount, consent_method, consent_at)
+      VALUES (${req.user?.id ?? null}, ${c.name}, ${c.email}, ${c.phone}, ${c.mrn}, ${c.amount_paise},
+              ${v.show_publicly}, ${v.show_amount}, 'online', now())
       RETURNING id`)) as unknown as Array<{ id: string }>;
 
     const [payment] = await db.insert(payments).values({
@@ -107,6 +130,8 @@ cabfContributionsRouter.post("/start", bookingWriteLimiter, optionalUser, async 
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
+      await db.update(payments).set({ status: "failed", updated_at: new Date() })
+        .where(eq(payments.id, payment.id)).catch(() => {});
       throw new ApiError(503, `Online payments are not available right now (${msg}). Please contact the branch office.`);
     }
 
@@ -132,12 +157,12 @@ cabfContributionsRouter.get("/list", async (req, res, next) => {
       ? sql`AND EXTRACT(YEAR FROM paid_at AT TIME ZONE 'Asia/Kolkata') = ${year}`
       : sql``;
     const rows = (await db.execute(sql`
-      SELECT id, name, amount_paise,
+      SELECT id, name, CASE WHEN show_amount THEN amount_paise END AS amount_paise,
         to_char(paid_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS paid_at
       FROM cabf_contributions
       WHERE status = 'paid' AND show_publicly AND NOT hidden ${yearCond}
       ORDER BY paid_at DESC
-      LIMIT 500`)) as unknown as Array<{ id: string; name: string; amount_paise: number; paid_at: string }>;
+      LIMIT 500`)) as unknown as Array<{ id: string; name: string; amount_paise: number | null; paid_at: string }>;
     const [tot] = (await db.execute(sql`
       SELECT count(*)::int AS count, COALESCE(sum(amount_paise), 0)::bigint AS total_paise
       FROM cabf_contributions WHERE status = 'paid' ${yearCond}`)) as unknown as Array<{ count: number; total_paise: string }>;
@@ -183,11 +208,15 @@ cabfContributionsAdminRouter.post("/", async (req: AuthedRequest, res, next) => 
   try {
     const c = readContributor(req.body);
     const note = trim(req.body?.note).slice(0, 300) || null;
-    const paidOn = trim(req.body?.paid_on);
-    const paidAt = paidOn && /^\d{4}-\d{2}-\d{2}$/.test(paidOn) ? new Date(`${paidOn}T12:00:00+05:30`) : new Date();
+    const paidAt = readDate(req.body?.paid_on) ?? new Date();
+    const v = visibilityCols(readVisibility(req.body, false) ?? "none");
+    const consent = readConsent(req.body, v.show_publicly);
     const [row] = await db.execute(sql`
-      INSERT INTO cabf_contributions (name, email, phone, mrn, amount_paise, show_publicly, status, source, note, paid_at, created_by)
-      VALUES (${c.name}, ${c.email}, ${c.phone}, ${c.mrn}, ${c.amount_paise}, ${c.show_publicly}, 'paid', 'manual', ${note}, ${paidAt.toISOString()}::timestamptz, ${req.user!.id})
+      INSERT INTO cabf_contributions (name, email, phone, mrn, amount_paise, show_publicly, show_amount,
+        consent_method, consent_at, status, source, note, paid_at, created_by)
+      VALUES (${c.name}, ${c.email}, ${c.phone}, ${c.mrn}, ${c.amount_paise}, ${v.show_publicly}, ${v.show_amount},
+        ${consent.method}, ${consent.at?.toISOString() ?? null}::timestamptz,
+        'paid', 'manual', ${note}, ${paidAt.toISOString()}::timestamptz, ${req.user!.id})
       RETURNING *`) as unknown as Array<Record<string, unknown>>;
     res.status(201).json({ row });
   } catch (err) { handleApiError(err, res, next); }
@@ -195,17 +224,96 @@ cabfContributionsAdminRouter.post("/", async (req: AuthedRequest, res, next) => 
 
 cabfContributionsAdminRouter.patch("/:id", async (req, res, next) => {
   try {
-    const id = trim(req.params.id);
-    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(404, "Not found");
-    const hidden = req.body?.hidden;
-    const name = trim(req.body?.name);
+    const id = idParam(req.params.id);
+    const [cur] = (await db.execute(sql`SELECT * FROM cabf_contributions WHERE id = ${id}::uuid`)) as unknown as Array<any>;
+    if (!cur) throw new ApiError(404, "Not found");
+    const b = req.body ?? {};
+    const has = (k: string) => Object.prototype.hasOwnProperty.call(b, k);
+
+    // Amount and date of an online payment come from the payment gateway —
+    // only offline entries can change them.
+    const offline = cur.source === "manual";
+    let amountPaise: number | null = null;
+    if (has("amount_rupees")) {
+      if (!offline) throw new ApiError(400, "The amount of an online payment can't be changed");
+      const rupees = Number(b.amount_rupees);
+      if (!Number.isFinite(rupees) || rupees < MIN_RUPEES || rupees > MAX_RUPEES) {
+        throw new ApiError(400, `Amount must be between ₹${MIN_RUPEES} and ₹${MAX_RUPEES.toLocaleString("en-IN")}`);
+      }
+      amountPaise = Math.round(rupees * 100);
+    }
+    let paidAt: Date | null = null;
+    if (has("paid_on")) {
+      if (!offline) throw new ApiError(400, "The date of an online payment can't be changed");
+      paidAt = readDate(b.paid_on);
+      if (!paidAt) throw new ApiError(400, "Date is not valid");
+    }
+    const email = has("email") ? (trim(b.email).toLowerCase() || "") : null;
+    if (email && !EMAIL_RE.test(email)) throw new ApiError(400, "Email is not valid");
+    const phone = has("phone") ? (trim(b.phone).replace(/[^\d+ ]/g, "").slice(0, 20) || "") : null;
+    const mrn = has("mrn") ? (trim(b.mrn).replace(/\D/g, "").slice(0, 8) || "") : null;
+    const note = has("note") ? (trim(b.note).slice(0, 300) || "") : null;
+    const name = has("name") ? trim(b.name).slice(0, 120) : null;
+    if (name === "") throw new ApiError(400, "Name is required");
+
+    const vis = readVisibility(b, false);
+    const v = vis ? visibilityCols(vis) : null;
+    const consentGiven = has("consent_method") || has("consent_on");
+    const consent = consentGiven ? readConsent(b, true) : null;
+    const hidden = typeof b.hidden === "boolean" ? b.hidden : null;
+
     const [row] = (await db.execute(sql`
       UPDATE cabf_contributions SET
-        hidden = COALESCE(${typeof hidden === "boolean" ? hidden : null}::boolean, hidden),
-        name   = COALESCE(${name || null}, name)
+        name           = COALESCE(${name}, name),
+        email          = CASE WHEN ${email}::text IS NULL THEN email ELSE NULLIF(${email}::text, '') END,
+        phone          = CASE WHEN ${phone}::text IS NULL THEN phone ELSE NULLIF(${phone}::text, '') END,
+        mrn            = CASE WHEN ${mrn}::text IS NULL THEN mrn ELSE NULLIF(${mrn}::text, '') END,
+        note           = CASE WHEN ${note}::text IS NULL THEN note ELSE NULLIF(${note}::text, '') END,
+        amount_paise   = COALESCE(${amountPaise}::int, amount_paise),
+        paid_at        = COALESCE(${paidAt?.toISOString() ?? null}::timestamptz, paid_at),
+        show_publicly  = COALESCE(${v?.show_publicly ?? null}::boolean, show_publicly),
+        show_amount    = COALESCE(${v?.show_amount ?? null}::boolean, show_amount),
+        consent_method = CASE WHEN ${consentGiven}::boolean THEN ${consent?.method ?? null}::text ELSE consent_method END,
+        consent_at     = CASE WHEN ${consentGiven}::boolean THEN ${consent?.at?.toISOString() ?? null}::timestamptz ELSE consent_at END,
+        hidden         = COALESCE(${hidden}::boolean, hidden)
       WHERE id = ${id}::uuid
       RETURNING *`)) as unknown as Array<Record<string, unknown>>;
-    if (!row) throw new ApiError(404, "Not found");
     res.json({ row });
   } catch (err) { handleApiError(err, res, next); }
 });
+
+// Delete — offline entries, or online ones that were never paid. A paid
+// online contribution is money on record: hide it instead.
+cabfContributionsAdminRouter.delete("/:id", async (req, res, next) => {
+  try {
+    const id = idParam(req.params.id);
+    const [cur] = (await db.execute(sql`SELECT source, status FROM cabf_contributions WHERE id = ${id}::uuid`)) as unknown as Array<any>;
+    if (!cur) throw new ApiError(404, "Not found");
+    if (cur.source !== "manual" && cur.status === "paid") {
+      throw new ApiError(400, "This was paid online, so it stays on record. Use Hide to take it off the public list.");
+    }
+    await db.execute(sql`DELETE FROM cabf_contributions WHERE id = ${id}::uuid`);
+    res.json({ ok: true });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+function idParam(raw: unknown): string {
+  const id = trim(raw);
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(404, "Not found");
+  return id;
+}
+
+function readDate(raw: unknown): Date | null {
+  const d = trim(raw);
+  return /^\d{4}-\d{2}-\d{2}$/.test(d) ? new Date(`${d}T12:00:00+05:30`) : null;
+}
+
+/** How and when the contributor agreed to be listed (admin-entered rows). */
+function readConsent(body: any, listed: boolean): { method: string | null; at: Date | null } {
+  if (!listed) return { method: null, at: null };
+  const m = trim(body?.consent_method);
+  if (!(CONSENT_METHODS as readonly string[]).includes(m)) {
+    throw new ApiError(400, "Say how the contributor agreed to be listed (written form, email or verbally)");
+  }
+  return { method: m, at: readDate(body?.consent_on) ?? new Date() };
+}
