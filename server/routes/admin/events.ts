@@ -899,8 +899,19 @@ eventsAdminRouter.post("/registrations/:id/approve-cancellation", canDecideCance
     if (reg.payment_id) {
       const [payment] = await db.select().from(payments).where(eq(payments.id, reg.payment_id)).limit(1);
       if (payment && payment.status === "success") {
+        // A group booking pays for several seats in one payment — only this
+        // seat's share is owed back. Several cancellations on one booking
+        // add up.
+        const meta = (payment.metadata as Record<string, any>) || {};
+        // seat_prices maps each seat holder's user id → their price incl. GST
+        // (members and non-members can pay different amounts).
+        const seatPrice = Number(meta.seat_prices?.[reg.user_id]) || 0;
+        const seats = Number(meta.seat_count) || 1;
+        const perSeat = seatPrice || Number(meta.per_seat_paise) || Math.round(payment.amount_paise / seats);
+        const alreadyOwed = Number(meta.needs_refund_paise) || 0;
+        const owed = Math.min(payment.amount_paise, alreadyOwed + perSeat);
         await db.update(payments).set({
-          metadata: { ...(payment.metadata as object || {}), needs_refund: "cancellation_approved" },
+          metadata: { ...meta, needs_refund: "cancellation_approved", needs_refund_paise: owed },
           updated_at: new Date(),
         }).where(eq(payments.id, payment.id));
         refundLine = "Your paid amount will be refunded to the original payment method by the branch treasurer within 5–7 business days.";

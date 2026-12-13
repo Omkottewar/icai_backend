@@ -23,7 +23,42 @@ const MAX_PER_TICK = 200;
 
 let intervalHandle: ReturnType<typeof setInterval> | null = null;
 
-export async function reconcileStuckPayments(): Promise<{ checked: number; confirmed: number; failed: number; stillPending: number; errored: number }> {
+// Last run on this machine — shown on the admin Payments page so a silent
+// failure (e.g. SabPaisa's firewall refusing our server) is visible.
+export type ReconcileSummary = {
+  checked: number; confirmed: number; failed: number; stillPending: number; errored: number;
+  expired: number; blocked: string | null; ran_at: string;
+};
+let lastRun: ReconcileSummary | null = null;
+export function lastReconcileRun(): ReconcileSummary | null { return lastRun; }
+
+/**
+ * Online checkouts that can never complete: Razorpay/legacy rows (those
+ * gateways are no longer used) and SabPaisa rows that never got a
+ * transaction id, all older than a day. Pay-at-venue and manual UPI rows
+ * are left alone — they wait for a person.
+ */
+async function expireAbandoned(): Promise<number> {
+  const rows = (await db.execute(sql`
+    UPDATE payments
+    SET status = 'failed',
+        rejected_reason = COALESCE(rejected_reason, 'Checkout abandoned — no payment received'),
+        updated_at = now()
+    WHERE deleted_at IS NULL
+      AND status IN ('created', 'pending')
+      AND created_at < now() - interval '24 hours'
+      AND (provider IN ('razorpay', 'legacy')
+           OR (provider = 'sabpaisa' AND client_txn_id IS NULL))
+    RETURNING id`)) as unknown as Array<{ id: string }>;
+  return rows.length;
+}
+
+export async function reconcileStuckPayments(): Promise<ReconcileSummary> {
+  let expired = 0;
+  try { expired = await expireAbandoned(); } catch (e) {
+    // eslint-disable-next-line no-console
+    console.error("[paymentReconciliationCron] expire abandoned failed", e);
+  }
   const stuck = await db
     .select({
       id: payments.id,
@@ -133,15 +168,27 @@ export async function reconcileStuckPayments(): Promise<{ checked: number; confi
     console.log(`[paymentReconciliationCron] skipped ${sabpaisaSkippedThisTick} SabPaisa row(s) — RECONCILE_SABPAISA=0`);
   }
 
-  return { checked: stuck.length, confirmed, failed, stillPending, errored };
+  lastRun = {
+    checked: stuck.length, confirmed, failed, stillPending, errored, expired,
+    blocked: sabpaisaBlocked ? sabpaisaBlocked.message : null,
+    ran_at: new Date().toISOString(),
+  };
+  return lastRun;
 }
 
 export function startPaymentReconciliationCron(): void {
   if (intervalHandle) return;
+  // First pass a few minutes after boot, so frequent deploys/restarts don't
+  // keep pushing the first check past the 30-minute mark.
+  setTimeout(() => {
+    reconcileStuckPayments()
+      .then((s) => { if (s.checked > 0 || s.expired > 0) console.log(`[paymentReconciliationCron] boot run`, s); })
+      .catch((err) => console.error("[paymentReconciliationCron] boot run failed", err));
+  }, 3 * 60 * 1000).unref?.();
   intervalHandle = setInterval(() => {
     reconcileStuckPayments()
       .then((summary) => {
-        if (summary.checked > 0) {
+        if (summary.checked > 0 || summary.expired > 0) {
           // eslint-disable-next-line no-console
           console.log(`[paymentReconciliationCron]`, summary);
         }

@@ -187,7 +187,8 @@ iutTransfersAdminRouter.post("/:id/executed", async (req, res, next) => {
       .set({
         status: "executed",
         executed_at: new Date(),
-        reference_number,
+        // Keep the reference entered at request time if none is given now.
+        ...(reference_number ? { reference_number } : {}),
         updated_at: new Date(),
       })
       .where(and(eq(iutTransfers.id, id), eq(iutTransfers.status, "approved")))

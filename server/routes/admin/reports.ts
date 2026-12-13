@@ -239,6 +239,7 @@ reportsAdminRouter.get("/payments-full.xlsx", async (req, res, next) => {
         COALESCE((SELECT SUM(r.amount_paise) FROM payment_refunds r
                    WHERE r.payment_id = p.id AND r.status = 'processed'), 0)::int AS refunded_paise,
         p.metadata->>'needs_refund'            AS refund_flag,
+        (p.metadata->>'needs_refund_paise')::int AS refund_owed_paise,
         COALESCE(p.sabpaisa_txn_id, p.razorpay_payment_id, p.upi_utr) AS gateway_ref,
         p.client_txn_id,
         COALESCE(p.sabpaisa_payment_mode,
@@ -323,7 +324,9 @@ reportsAdminRouter.get("/payments-full.xlsx", async (req, res, next) => {
     `)) as unknown as Array<Record<string, any>>;
 
     const owedRows = paymentRows
-      .filter((r) => r.refund_flag && Number(r.refunded_paise) < Number(r.total_paise))
+      // Owed = the flagged share (one cancelled seat of a group booking) or
+      // the whole payment when no share was recorded.
+      .filter((r) => r.refund_flag && Number(r.refunded_paise) < Number(r.refund_owed_paise ?? r.total_paise))
       .map((r) => ({
         created_at: r.created_at,
         payer: r.payer,
@@ -333,7 +336,7 @@ reportsAdminRouter.get("/payments-full.xlsx", async (req, res, next) => {
         reason: String(r.refund_flag).replace(/_/g, " "),
         total_paise: r.total_paise,
         refunded_paise: r.refunded_paise,
-        owed_paise: Number(r.total_paise) - Number(r.refunded_paise),
+        owed_paise: Number(r.refund_owed_paise ?? r.total_paise) - Number(r.refunded_paise),
         gateway_ref: r.gateway_ref,
         payment_id: r.payment_id,
       }));

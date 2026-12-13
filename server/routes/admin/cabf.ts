@@ -94,6 +94,19 @@ cabfAdminRouter.patch("/:id", async (req: AuthedRequest, res, next) => {
       throw new ApiError(400, `status must be one of: ${STATUSES.join(", ")}`);
     }
 
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(404, "Request not found");
+    const [cur] = await db.select({ status: cabfAssistanceRequests.status, disbursed_amount_paise: cabfAssistanceRequests.disbursed_amount_paise })
+      .from(cabfAssistanceRequests).where(eq(cabfAssistanceRequests.id, id)).limit(1);
+    if (!cur) throw new ApiError(404, "Request not found");
+    // Money paid out stays on record.
+    if (cur.status === "disbursed" && status !== "disbursed") {
+      throw new ApiError(400, "This request has already been paid out and can't change status");
+    }
+    if (status === "disbursed") {
+      const amt = "disbursed_amount_paise" in req.body ? Number(req.body.disbursed_amount_paise) : Number(cur.disbursed_amount_paise);
+      if (!(amt > 0)) throw new ApiError(400, "Enter the amount paid out");
+    }
+
     const patch: Record<string, unknown> = { status, updated_at: new Date() };
     if ("decision_note" in req.body)        patch.decision_note = trim(req.body.decision_note) || null;
     if ("disbursed_amount_paise" in req.body) {

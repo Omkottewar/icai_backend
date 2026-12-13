@@ -1,12 +1,68 @@
 import { Router } from "express";
 import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
-import { bills, users, events, committees, vendors, expenseCategories } from "../../../schema/index.js";
+import { bills, users, events, committees, vendors, expenseCategories, files } from "../../../schema/index.js";
+import { loadUserPermissions } from "../../auth/permissions.js";
+import { storage } from "../../lib/storage.js";
 import type { AuthedRequest } from "../../middleware/requireUser.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
 
 export const billsAdminRouter = Router();
+
+// How a bill was paid — kept outside the Drizzle schema (added here on
+// first use) so older code paths selecting `bills` are unaffected.
+let ensured: Promise<void> | null = null;
+function ensureBillPaymentCols(): Promise<void> {
+  ensured ??= db.execute(sql.raw(`
+    ALTER TABLE bills ADD COLUMN IF NOT EXISTS payment_mode text;
+    ALTER TABLE bills ADD COLUMN IF NOT EXISTS payment_ref text;
+  `)).then(() => undefined).catch((e) => { ensured = null; throw e; });
+  return ensured;
+}
+billsAdminRouter.use(async (_req, _res, next) => {
+  try { await ensureBillPaymentCols(); next(); } catch (e) { next(e); }
+});
+
+// Maker–checker: the accountant records bills; only the treasurer, the
+// branch chairman or an admin may approve, reject or mark them paid — and
+// never a bill they submitted themselves (admins excepted, for a
+// one-person office).
+const APPROVER_ROLES = ["admin", "branch_treasurer", "branch_chairman"];
+async function canApprove(userId: string): Promise<boolean> {
+  const perms = await loadUserPermissions(userId);
+  return APPROVER_ROLES.some((r) => perms.codes.has(r));
+}
+async function assertApprover(req: AuthedRequest, billId: string) {
+  const userId = req.user!.id;
+  const perms = await loadUserPermissions(userId);
+  if (!APPROVER_ROLES.some((r) => perms.codes.has(r))) {
+    throw new ApiError(403, "Only the Treasurer or Branch Chairman can approve bills");
+  }
+  if (!perms.isAdmin) {
+    const [b] = await db.select({ submitted_by: bills.submitted_by }).from(bills).where(eq(bills.id, billId)).limit(1);
+    if (b?.submitted_by === userId) throw new ApiError(403, "You submitted this bill, so someone else has to approve it");
+  }
+}
+
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+function billId(raw: unknown): string {
+  const id = trim(raw);
+  if (!UUID_RE.test(id)) throw new ApiError(404, "Bill not found");
+  return id;
+}
+function optUuid(v: unknown, label: string): string | null {
+  const s = trim(v);
+  if (!s) return null;
+  if (!UUID_RE.test(s)) throw new ApiError(400, `${label} is not valid`);
+  return s;
+}
+function readAmount(v: unknown, label: string): number {
+  const n = Math.round(Number(v));
+  if (!Number.isFinite(n) || n <= 0) throw new ApiError(400, `${label} must be more than ₹0`);
+  return n;
+}
+const PAY_MODES = ["neft", "cheque", "upi", "cash", "card", "other"];
 
 const STATUSES = ["draft", "submitted", "approved", "rejected", "paid"] as const;
 type Status = typeof STATUSES[number];
@@ -59,8 +115,15 @@ billsAdminRouter.get("/", async (req, res, next) => {
         event_title:      events.title,
         committee_name:   committees.name,
         submitted_by_name: users.name,
+        submitted_by:     bills.submitted_by,
+        document_file_id: bills.document_file_id,
+        document_path:    files.storage_path,
+        document_name:    files.name,
+        payment_mode:     sql<string | null>`bills.payment_mode`,
+        payment_ref:      sql<string | null>`bills.payment_ref`,
       })
       .from(bills)
+      .leftJoin(files, eq(files.id, bills.document_file_id))
       .leftJoin(events, eq(events.id, bills.event_id))
       .leftJoin(committees, eq(committees.id, bills.committee_id))
       .leftJoin(users, eq(users.id, bills.submitted_by))
@@ -76,7 +139,19 @@ billsAdminRouter.get("/", async (req, res, next) => {
       .from(bills)
       .where(and(...conds));
 
-    res.json({ rows, total, page, pageSize });
+    const me = (req as AuthedRequest).user!.id;
+    const approver = await canApprove(me);
+    const perms = await loadUserPermissions(me);
+    res.json({
+      rows: rows.map(({ document_path, ...r }) => ({
+        ...r,
+        document_url: document_path ? storage().url(document_path) : null,
+        // Whether *this* viewer may approve / reject / mark paid this row.
+        can_approve: approver && (perms.isAdmin || r.submitted_by !== me),
+      })),
+      total, page, pageSize,
+      can_approve: approver,
+    });
   } catch (err) { handleApiError(err, res, next); }
 });
 
@@ -104,6 +179,8 @@ billsAdminRouter.get("/export.csv", async (req, res, next) => {
       submitted_by:     users.name,
       approved_at:      bills.approved_at,
       paid_at:          bills.paid_at,
+      payment_mode:     sql<string | null>`bills.payment_mode`,
+      payment_ref:      sql<string | null>`bills.payment_ref`,
       rejection_reason: bills.rejection_reason,
     })
       .from(bills)
@@ -118,14 +195,14 @@ billsAdminRouter.get("/export.csv", async (req, res, next) => {
     const csv = buildCsv(
       ["Bill date", "Status", "Vendor", "Description", "Amount (₹)",
        "Budget (₹)", "Bill number", "Category", "Committee", "Event",
-       "Submitted at", "Submitted by", "Approved at", "Paid at", "Rejection reason"],
+       "Submitted at", "Submitted by", "Approved at", "Paid at", "Paid by (mode)", "Payment reference", "Rejection reason"],
       rows,
       (r) => [
         r.bill_date, r.status, r.vendor_name, r.description,
         r.amount_paise != null ? (Number(r.amount_paise) / 100).toFixed(2) : "",
         r.budget_paise != null ? (Number(r.budget_paise) / 100).toFixed(2) : "",
         r.bill_number, r.category_label, r.committee_name, r.event_title,
-        r.submitted_at, r.submitted_by, r.approved_at, r.paid_at, r.rejection_reason,
+        r.submitted_at, r.submitted_by, r.approved_at, r.paid_at, r.payment_mode, r.payment_ref, r.rejection_reason,
       ],
     );
     sendCsv(res, `bills-${status || "all"}`, csv);
@@ -138,20 +215,17 @@ billsAdminRouter.post("/", async (req: AuthedRequest, res, next) => {
   try {
     const vendor_name = need(trim(req.body?.vendor_name), "Vendor name");
     const bill_date = parseDate(req.body?.bill_date, "Bill date");
-    const amount_paise = Math.trunc(Number(req.body?.amount_paise));
-    if (!Number.isFinite(amount_paise) || amount_paise < 0) {
-      throw new ApiError(400, "amount_paise must be a non-negative integer");
-    }
+    const amount_paise = readAmount(req.body?.amount_paise, "Amount");
 
     const description    = trim(req.body?.description) || null;
     const bill_number    = trim(req.body?.bill_number) || null;
-    const event_id       = trim(req.body?.event_id) || null;
-    const committee_id   = trim(req.body?.committee_id) || null;
-    const document_file_id = trim(req.body?.document_file_id) || null;
-    const vendor_id      = trim(req.body?.vendor_id) || null;
-    const category_id    = trim(req.body?.category_id) || null;
-    const budget_paise = req.body?.budget_paise != null
-      ? Math.trunc(Number(req.body.budget_paise)) || null
+    const event_id       = optUuid(req.body?.event_id, "Event");
+    const committee_id   = optUuid(req.body?.committee_id, "Committee");
+    const document_file_id = optUuid(req.body?.document_file_id, "Bill copy");
+    const vendor_id      = optUuid(req.body?.vendor_id, "Vendor");
+    const category_id    = optUuid(req.body?.category_id, "Category");
+    const budget_paise = req.body?.budget_paise != null && req.body.budget_paise !== ""
+      ? readAmount(req.body.budget_paise, "Budget")
       : null;
 
     const submit = req.body?.submit === true;
@@ -182,29 +256,30 @@ billsAdminRouter.post("/", async (req: AuthedRequest, res, next) => {
 // Edit a draft bill. Once submitted, a bill is locked except via approve/reject.
 billsAdminRouter.patch("/:id", async (req: AuthedRequest, res, next) => {
   try {
-    const id = need(trim(req.params.id), "Bill ID");
+    const id = billId(req.params.id);
     const [existing] = await db.select().from(bills)
       .where(and(eq(bills.id, id), isNull(bills.deleted_at)))
       .limit(1);
     if (!existing) throw new ApiError(404, "Bill not found");
     if (existing.status !== "draft") {
-      throw new ApiError(409, "Bill is no longer a draft; ask the treasurer to reject and reopen");
+      throw new ApiError(409, "Only drafts can be edited. A rejected bill can be reopened as a draft first.");
     }
 
     const patch: Record<string, unknown> = { updated_at: new Date() };
     if (typeof req.body?.vendor_name === "string") patch.vendor_name = trim(req.body.vendor_name);
     if (typeof req.body?.description === "string") patch.description = trim(req.body.description) || null;
     if (typeof req.body?.bill_number === "string") patch.bill_number = trim(req.body.bill_number) || null;
-    if (req.body?.amount_paise !== undefined) patch.amount_paise = Math.trunc(Number(req.body.amount_paise));
+    if (typeof patch.vendor_name === "string" && !patch.vendor_name) throw new ApiError(400, "Vendor name is required");
+    if (req.body?.amount_paise !== undefined) patch.amount_paise = readAmount(req.body.amount_paise, "Amount");
     if (req.body?.budget_paise !== undefined) {
-      patch.budget_paise = req.body.budget_paise == null ? null : Math.trunc(Number(req.body.budget_paise));
+      patch.budget_paise = req.body.budget_paise == null || req.body.budget_paise === "" ? null : readAmount(req.body.budget_paise, "Budget");
     }
     if (typeof req.body?.bill_date === "string") patch.bill_date = parseDate(req.body.bill_date, "Bill date");
-    if ("event_id" in req.body) patch.event_id = req.body.event_id || null;
-    if ("committee_id" in req.body) patch.committee_id = req.body.committee_id || null;
-    if ("vendor_id" in req.body) patch.vendor_id = req.body.vendor_id || null;
-    if ("category_id" in req.body) patch.category_id = req.body.category_id || null;
-    if ("document_file_id" in req.body) patch.document_file_id = req.body.document_file_id || null;
+    if ("event_id" in req.body) patch.event_id = optUuid(req.body.event_id, "Event");
+    if ("committee_id" in req.body) patch.committee_id = optUuid(req.body.committee_id, "Committee");
+    if ("vendor_id" in req.body) patch.vendor_id = optUuid(req.body.vendor_id, "Vendor");
+    if ("category_id" in req.body) patch.category_id = optUuid(req.body.category_id, "Category");
+    if ("document_file_id" in req.body) patch.document_file_id = optUuid(req.body.document_file_id, "Bill copy");
 
     const [row] = await db.update(bills).set(patch as any).where(eq(bills.id, id)).returning();
     res.json({ item: row });
@@ -215,9 +290,9 @@ billsAdminRouter.patch("/:id", async (req: AuthedRequest, res, next) => {
 // Accountant submits a draft for treasurer approval.
 billsAdminRouter.post("/:id/submit", async (req: AuthedRequest, res, next) => {
   try {
-    const id = need(trim(req.params.id), "Bill ID");
+    const id = billId(req.params.id);
     const [row] = await db.update(bills)
-      .set({ status: "submitted", submitted_at: new Date(), submitted_by: req.user?.id ?? null, updated_at: new Date() })
+      .set({ status: "submitted", submitted_at: new Date(), submitted_by: req.user?.id ?? null, rejection_reason: null, updated_at: new Date() })
       .where(and(eq(bills.id, id), eq(bills.status, "draft")))
       .returning();
     if (!row) throw new ApiError(404, "Bill not found or not in draft state");
@@ -228,7 +303,8 @@ billsAdminRouter.post("/:id/submit", async (req: AuthedRequest, res, next) => {
 // ─── POST /api/admin/bills/:id/approve ────────────────────────────────────
 billsAdminRouter.post("/:id/approve", async (req: AuthedRequest, res, next) => {
   try {
-    const id = need(trim(req.params.id), "Bill ID");
+    const id = billId(req.params.id);
+    await assertApprover(req, id);
     const [row] = await db.update(bills)
       .set({ status: "approved", approved_by: req.user?.id ?? null, approved_at: new Date(), updated_at: new Date() })
       .where(and(eq(bills.id, id), eq(bills.status, "submitted")))
@@ -241,7 +317,8 @@ billsAdminRouter.post("/:id/approve", async (req: AuthedRequest, res, next) => {
 // ─── POST /api/admin/bills/:id/reject ─────────────────────────────────────
 billsAdminRouter.post("/:id/reject", async (req: AuthedRequest, res, next) => {
   try {
-    const id = need(trim(req.params.id), "Bill ID");
+    const id = billId(req.params.id);
+    await assertApprover(req, id);
     const reason = need(trim(req.body?.reason), "Rejection reason");
     const [row] = await db.update(bills)
       .set({
@@ -259,14 +336,41 @@ billsAdminRouter.post("/:id/reject", async (req: AuthedRequest, res, next) => {
 });
 
 // ─── POST /api/admin/bills/:id/paid ───────────────────────────────────────
-billsAdminRouter.post("/:id/paid", async (_req, res, next) => {
+// Body: { payment_mode, payment_ref?, paid_on? (yyyy-mm-dd) }
+billsAdminRouter.post("/:id/paid", async (req: AuthedRequest, res, next) => {
   try {
-    const id = need(trim((_req as any).params.id), "Bill ID");
+    const id = billId(req.params.id);
+    await assertApprover(req, id);
+    const mode = trim(req.body?.payment_mode).toLowerCase();
+    if (!PAY_MODES.includes(mode)) throw new ApiError(400, "Choose how the bill was paid (NEFT, cheque, UPI, cash…)");
+    const ref = trim(req.body?.payment_ref).slice(0, 100) || null;
+    if ((mode === "neft" || mode === "cheque" || mode === "upi") && !ref) {
+      throw new ApiError(400, mode === "cheque" ? "Enter the cheque number" : "Enter the transaction reference (UTR)");
+    }
+    const paidOn = trim(req.body?.paid_on);
+    const paidAt = /^\d{4}-\d{2}-\d{2}$/.test(paidOn) ? new Date(`${paidOn}T12:00:00+05:30`) : new Date();
+    if (paidAt.getTime() > Date.now() + 86_400_000) throw new ApiError(400, "Payment date can't be in the future");
+    const rows = (await db.execute(sql`
+      UPDATE bills SET status = 'paid', paid_at = ${paidAt.toISOString()}::timestamptz,
+        payment_mode = ${mode}, payment_ref = ${ref}, updated_at = now()
+      WHERE id = ${id}::uuid AND status = 'approved' AND deleted_at IS NULL
+      RETURNING *`)) as unknown as Array<Record<string, unknown>>;
+    if (!rows[0]) throw new ApiError(404, "Bill not found or not in approved state");
+    res.json({ item: rows[0] });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── POST /api/admin/bills/:id/reopen ─────────────────────────────────────
+// A rejected bill goes back to draft so the accountant can fix and
+// resubmit it. The rejection reason is kept until it's resubmitted.
+billsAdminRouter.post("/:id/reopen", async (req: AuthedRequest, res, next) => {
+  try {
+    const id = billId(req.params.id);
     const [row] = await db.update(bills)
-      .set({ status: "paid", paid_at: new Date(), updated_at: new Date() })
-      .where(and(eq(bills.id, id), eq(bills.status, "approved")))
+      .set({ status: "draft", approved_by: null, approved_at: null, updated_at: new Date() })
+      .where(and(eq(bills.id, id), eq(bills.status, "rejected"), isNull(bills.deleted_at)))
       .returning();
-    if (!row) throw new ApiError(404, "Bill not found or not in approved state");
+    if (!row) throw new ApiError(404, "Bill not found or not rejected");
     res.json({ item: row });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -275,7 +379,7 @@ billsAdminRouter.post("/:id/paid", async (_req, res, next) => {
 // Soft-delete; only allowed for drafts.
 billsAdminRouter.delete("/:id", async (req, res, next) => {
   try {
-    const id = need(trim(req.params.id), "Bill ID");
+    const id = billId(req.params.id);
     const [row] = await db.update(bills)
       .set({ deleted_at: new Date(), updated_at: new Date() })
       .where(and(eq(bills.id, id), eq(bills.status, "draft"), isNull(bills.deleted_at)))

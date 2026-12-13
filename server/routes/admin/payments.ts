@@ -21,6 +21,7 @@ import { buildInitRedirect, enquireTransaction, amountMatches, paiseToRupees } f
 import { describeSabPaisa } from "../../lib/sabpaisa/types.js";
 import { confirmPaymentAndFulfil, markPaymentFailed } from "../../lib/payments/confirm.js";
 import { realPayer, REAL_PAYER_P } from "../../lib/testAccounts.js";
+import { lastReconcileRun, reconcileStuckPayments } from "../../lib/paymentReconciliationCron.js";
 
 // Compact helper: null for empty paths so the admin UI can skip the
 // "View screenshot" link when no attachment was submitted.
@@ -120,7 +121,10 @@ paymentsAdminRouter.get("/summary", async (req, res, next) => {
     const [byStatus] = (await db.execute(sql`
       SELECT
         coalesce(sum(CASE WHEN status = 'success'              THEN amount_paise ELSE 0 END), 0)::bigint AS success_paise,
-        coalesce(sum(CASE WHEN status IN ('refunded','partially_refunded') THEN amount_paise ELSE 0 END), 0)::bigint AS refunded_paise,
+        -- Money actually sent back: processed refunds on these payments.
+        coalesce((SELECT sum(r.amount_paise) FROM payment_refunds r
+                   WHERE r.status = 'processed' AND r.payment_id IN (
+                     SELECT p2.id FROM payments p2 WHERE p2.created_at >= ${sinceSql})), 0)::bigint AS refunded_paise,
         coalesce(sum(CASE WHEN status = 'failed'               THEN amount_paise ELSE 0 END), 0)::bigint AS failed_paise,
         count(*)::int                                                                                AS total_count,
         count(*) FILTER (WHERE status = 'success')::int                                              AS success_count,
@@ -382,6 +386,25 @@ paymentsAdminRouter.post("/:id/reject", async (req: AuthedRequest, res, next) =>
     }
 
     res.json({ ok: true, payment: updated });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── Stuck-payment auto-check ────────────────────────────────────────────
+// GET  /reconcile → when the 30-minute check last ran on this server and
+//                   what it found (incl. "SabPaisa is blocking us").
+// POST /reconcile → run it now.
+paymentsAdminRouter.get("/reconcile", async (_req, res, next) => {
+  try {
+    const [{ stuck }] = (await db.execute(sql`
+      SELECT count(*)::int AS stuck FROM payments
+      WHERE deleted_at IS NULL AND provider = 'sabpaisa' AND status = 'pending'
+        AND client_txn_id IS NOT NULL AND created_at < now() - interval '1 hour'`)) as unknown as Array<{ stuck: number }>;
+    res.json({ last_run: lastReconcileRun(), stuck_sabpaisa: Number(stuck) });
+  } catch (err) { handleApiError(err, res, next); }
+});
+paymentsAdminRouter.post("/reconcile", async (_req, res, next) => {
+  try {
+    res.json({ last_run: await reconcileStuckPayments() });
   } catch (err) { handleApiError(err, res, next); }
 });
 

@@ -59,6 +59,45 @@ refundsAdminRouter.get("/", async (req, res, next) => {
   } catch (err) { handleApiError(err, res, next); }
 });
 
+// ─── GET /api/admin/refunds/owed ──────────────────────────────────────────
+// Payments the system has flagged as owing money back (a paid registration
+// whose cancellation was approved, a booking that arrived after the event
+// filled up, a job posting deleted/closed after paying) that don't yet
+// have refunds covering the amount. This is the treasurer's to-do list —
+// "Start refund" turns a row into a refund request.
+const OWED_REASON: Record<string, string> = {
+  cancellation_approved: "Cancellation approved",
+  event_full_after_payment: "Event was full when payment arrived",
+  posting_deleted_after_payment: "Job posting deleted after payment",
+  duplicate_posting_payment: "Job posting paid twice",
+};
+refundsAdminRouter.get("/owed", async (_req, res, next) => {
+  try {
+    const rows = (await db.execute(sql`
+      SELECT p.id AS payment_id, p.created_at, p.amount_paise, p.purpose,
+             p.metadata->>'needs_refund' AS flag,
+             COALESCE((p.metadata->>'needs_refund_paise')::int, p.amount_paise) AS owed_total_paise,
+             COALESCE(p.sabpaisa_txn_id, p.razorpay_payment_id, p.upi_utr) AS gateway_ref,
+             COALESCE(p.metadata->>'event_title', '') AS item,
+             u.name AS payer_name, u.email AS payer_email, u.phone AS payer_phone,
+             COALESCE((SELECT SUM(r.amount_paise) FROM payment_refunds r
+                        WHERE r.payment_id = p.id AND r.status <> 'rejected'), 0)::int AS in_pipeline_paise
+      FROM payments p
+      LEFT JOIN users u ON u.id = p.payer_user_id
+      WHERE p.deleted_at IS NULL AND p.status = 'success' AND p.metadata->>'needs_refund' IS NOT NULL
+      ORDER BY p.updated_at DESC
+      LIMIT 500`)) as unknown as Array<Record<string, any>>;
+    const items = rows
+      .map((r) => ({
+        ...r,
+        reason: OWED_REASON[r.flag] ?? String(r.flag).replace(/_/g, " "),
+        owed_paise: Math.max(0, Math.min(Number(r.owed_total_paise), Number(r.amount_paise)) - Number(r.in_pipeline_paise)),
+      }))
+      .filter((r) => r.owed_paise > 0);
+    res.json({ items, total_owed_paise: items.reduce((s, r) => s + r.owed_paise, 0) });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
 // ─── GET /api/admin/refunds/export.csv ────────────────────────────────────
 refundsAdminRouter.get("/export.csv", async (req, res, next) => {
   try {
@@ -110,6 +149,7 @@ refundsAdminRouter.get("/export.csv", async (req, res, next) => {
 refundsAdminRouter.post("/", async (req: AuthedRequest, res, next) => {
   try {
     const payment_id = need(trim(req.body?.payment_id), "Payment ID");
+    if (!/^[0-9a-f-]{36}$/i.test(payment_id)) throw new ApiError(404, "Payment not found");
     const reason = need(trim(req.body?.reason), "Reason");
     const amount_paise = Math.trunc(Number(req.body?.amount_paise));
     if (!Number.isFinite(amount_paise) || amount_paise <= 0) {
@@ -119,8 +159,17 @@ refundsAdminRouter.post("/", async (req: AuthedRequest, res, next) => {
     const [payment] = await db.select().from(payments).where(eq(payments.id, payment_id)).limit(1);
     if (!payment) throw new ApiError(404, "Payment not found");
     if (payment.status !== "success") throw new ApiError(400, "Only successful payments can be refunded");
-    if (amount_paise > payment.amount_paise) {
-      throw new ApiError(400, "Refund amount exceeds the original payment");
+    // Count refunds already in the pipeline, not just this one — two partial
+    // refunds must not add up to more than was paid.
+    const [{ already }] = await db
+      .select({ already: sql<number>`COALESCE(SUM(${paymentRefunds.amount_paise}), 0)::int` })
+      .from(paymentRefunds)
+      .where(and(eq(paymentRefunds.payment_id, payment_id), sql`${paymentRefunds.status} <> 'rejected'`));
+    const left = payment.amount_paise - Number(already);
+    if (amount_paise > left) {
+      throw new ApiError(400, left <= 0
+        ? "This payment has already been fully refunded (or a refund for the full amount is pending)"
+        : `Only ₹${(left / 100).toLocaleString("en-IN")} of this payment is left to refund`);
     }
 
     const [row] = await db.insert(paymentRefunds).values({
@@ -183,7 +232,7 @@ refundsAdminRouter.post("/:id/reject", async (req: AuthedRequest, res, next) => 
 refundsAdminRouter.post("/:id/processed", async (req, res, next) => {
   try {
     const id = need(trim(req.params.id), "Refund ID");
-    const gateway_refund_id = trim(req.body?.gateway_refund_id) || null;
+    const gateway_refund_id = need(trim(req.body?.gateway_refund_id), "Refund reference (gateway refund ID or bank UTR)");
 
     const [row] = await db.update(paymentRefunds)
       .set({
