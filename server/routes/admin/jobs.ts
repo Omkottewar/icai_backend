@@ -2,8 +2,10 @@ import { Router } from "express";
 import { and, asc, desc, eq, ilike, isNull, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
 import {
-  jobPostings, firms, employers, users, jobCategories,
+  jobPostings, firms, employers, users, jobCategories, jobApplications, files,
 } from "../../../schema/index.js";
+import { setApplicationStatus } from "../../lib/jobApplicationStatus.js";
+import { storage } from "../../lib/storage.js";
 import type { AuthedRequest } from "../../middleware/requireUser.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { dispatchJobAlerts } from "../../lib/jobAlerts.js";
@@ -57,6 +59,9 @@ jobsAdminRouter.get("/", async (req, res, next) => {
         poster_name: users.name,
         firm_name: firms.name,
         employer_name: employers.company_name,
+        employer_id: jobPostings.employer_id,
+        applicant_count: sql<number>`(SELECT count(*)::int FROM job_applications a
+          WHERE a.posting_id = ${jobPostings.id} AND a.status <> 'withdrawn')`,
       })
       .from(jobPostings)
       .leftJoin(users, eq(users.id, jobPostings.poster_user_id))
@@ -148,6 +153,67 @@ jobsAdminRouter.get("/_meta/lookups", async (_req, res, next) => {
 });
 
 // ─── GET /api/admin/jobs/:id ──────────────────────────────────────────────────
+// ─── Applicants ──────────────────────────────────────────────────────────────
+// Branch-posted jobs have no employer account, so the admin reviews their
+// applicants here. Works for any posting (admins can also look at an
+// employer's applicants when helping them).
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+
+jobsAdminRouter.get("/:id/applicants", async (req, res, next) => {
+  try {
+    const id = String(req.params.id);
+    if (!UUID_RE.test(id)) throw new ApiError(404, "Posting not found");
+    const items = await db
+      .select({
+        id: jobApplications.id,
+        user_id: jobApplications.user_id,
+        applicant_name: users.name,
+        applicant_email: users.email,
+        applicant_phone: users.phone,
+        applicant_role: users.primary_role,
+        status: jobApplications.status,
+        status_note: jobApplications.status_note,
+        cover_message: jobApplications.cover_message,
+        created_at: jobApplications.created_at,
+        reviewed_at: jobApplications.reviewed_at,
+        withdrawn_at: jobApplications.withdrawn_at,
+        resume_file_id: jobApplications.resume_file_id,
+      })
+      .from(jobApplications)
+      .leftJoin(users, eq(users.id, jobApplications.user_id))
+      .where(eq(jobApplications.posting_id, id))
+      .orderBy(desc(jobApplications.created_at));
+    res.json({ items });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+jobsAdminRouter.get("/applications/:appId/resume", async (req, res, next) => {
+  try {
+    const appId = String(req.params.appId);
+    if (!UUID_RE.test(appId)) throw new ApiError(404, "Application not found");
+    const [app] = await db.select({ resume_file_id: jobApplications.resume_file_id })
+      .from(jobApplications).where(eq(jobApplications.id, appId)).limit(1);
+    if (!app) throw new ApiError(404, "Application not found");
+    if (!app.resume_file_id) throw new ApiError(404, "Resume is no longer available");
+    const [f] = await db.select().from(files).where(eq(files.id, app.resume_file_id)).limit(1);
+    if (!f) throw new ApiError(404, "Resume is no longer available");
+    res.json({ url: storage().url(f.storage_path), name: f.name });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+jobsAdminRouter.patch("/applications/:appId", async (req: AuthedRequest, res, next) => {
+  try {
+    const item = await setApplicationStatus({
+      appId: String(req.params.appId),
+      status: trim(req.body?.status),
+      note: trim(req.body?.status_note) || null,
+      reviewerId: req.user!.id,
+      canAccess: () => true,
+    });
+    res.json({ item });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
 jobsAdminRouter.get("/:id", async (req, res, next) => {
   try {
     const [row] = await db

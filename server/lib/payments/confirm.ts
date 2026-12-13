@@ -159,16 +159,24 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
         };
       }
 
-      if (posting.status !== "active") {
+      // Publish only a posting still waiting for its fee. A second payment
+      // for an already-live posting (an old checkout tab completing late)
+      // or one for a posting the employer closed meanwhile is kept as
+      // received but flagged for the treasurer to refund.
+      let needsRefund: string | null = null;
+      if (posting.status === "pending_payment") {
         await tx.update(jobPostings).set({
           status:     "active",
           payment_id: payment.id,
           updated_at: new Date(),
         }).where(eq(jobPostings.id, posting.id));
+      } else if (posting.payment_id !== payment.id) {
+        needsRefund = posting.status === "active" ? "duplicate_posting_payment" : `posting_${posting.status}_before_payment`;
       }
 
       await tx.update(payments).set({
         status: "success",
+        ...(needsRefund ? { metadata: { ...(payment.metadata as object || {}), needs_refund: needsRefund } } : {}),
         updated_at: new Date(),
       }).where(eq(payments.id, payment.id));
 
@@ -177,7 +185,8 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
         event: null,
         createdRows: [] as Array<{ id: string; user_id: string; status: string }>,
         waitlistedCount: 0,
-        activatedPostingId: posting.id,
+        // Alerts go out only when this payment actually published it.
+        activatedPostingId: posting.status === "pending_payment" ? posting.id : null,
         payerSummary: null,
       };
     }

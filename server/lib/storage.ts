@@ -1,6 +1,6 @@
 import { mkdir, writeFile, unlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
 // Thin abstraction over the bytes-on-disk operations the file pipeline needs.
@@ -36,9 +36,11 @@ const UPLOAD_DIR = "uploads";
 
 class LocalDiskDriver implements StorageDriver {
   async put(bucket: string, filename: string, bytes: Buffer): Promise<string> {
-    const dirAbs = join(process.cwd(), UPLOAD_DIR, bucket);
+    const fileAbs = join(process.cwd(), UPLOAD_DIR, bucket, filename);
+    // filename can carry sub-folders (e.g. resumes/<user>/<file>.pdf).
+    const dirAbs = dirname(fileAbs);
     if (!existsSync(dirAbs)) await mkdir(dirAbs, { recursive: true });
-    await writeFile(join(dirAbs, filename), bytes);
+    await writeFile(fileAbs, bytes);
     return `${bucket}/${filename}`;
   }
 

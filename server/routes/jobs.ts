@@ -10,6 +10,10 @@ import { optionalUser, type AuthedRequest } from "../middleware/requireUser.js";
 
 export const publicJobsRouter = Router();
 
+// A posting past its expiry date stops showing and stops taking applications
+// even before anyone flips its status.
+const notExpired = sql`(${jobPostings.expires_at} IS NULL OR ${jobPostings.expires_at} > now())`;
+
 // Attach req.user opportunistically — the /api/jobs listing enriches each
 // row with the caller's saved + application state when signed in.
 publicJobsRouter.use(optionalUser);
@@ -36,6 +40,7 @@ publicJobsRouter.get("/", async (req: AuthedRequest, res, next) => {
     const conds = [
       isNull(jobPostings.deleted_at),
       eq(jobPostings.status, "active"),
+      notExpired,
     ];
     if (VALID_TYPES.includes(type as any)) {
       conds.push(eq(jobPostings.type, type as typeof VALID_TYPES[number]));
@@ -163,6 +168,7 @@ publicJobsRouter.get("/recommended", async (req: AuthedRequest, res, next) => {
     const conds = [
       isNull(jobPostings.deleted_at),
       eq(jobPostings.status, "active"),
+      notExpired,
       inArray(jobPostings.category_id, categoryIds),
     ];
     if (VALID_TYPES.includes(type as any)) {
@@ -243,6 +249,7 @@ publicJobsRouter.get("/:id", async (req: AuthedRequest, res, next) => {
       .where(and(
         eq(jobPostings.id, id),
         eq(jobPostings.status, "active"),
+      notExpired,
         isNull(jobPostings.deleted_at),
       ))
       .limit(1);
@@ -282,6 +289,7 @@ publicJobsRouter.get("/:id", async (req: AuthedRequest, res, next) => {
     const relatedConds = [
       isNull(jobPostings.deleted_at),
       eq(jobPostings.status, "active"),
+      notExpired,
     ];
     if (row.category_id) {
       relatedConds.push(eq(jobPostings.category_id, row.category_id));

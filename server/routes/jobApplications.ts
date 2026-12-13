@@ -10,7 +10,7 @@
 // req.employer. Duplicating that here would just complicate role logic.
 
 import { Router } from "express";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import {
   jobApplications, jobPostings, users, files, employers, firms, employerUsers,
@@ -20,6 +20,7 @@ import { sameOrigin } from "../middleware/sameOrigin.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { notify } from "../lib/notify.js";
 import { storage } from "../lib/storage.js";
+import { applicantsUrlFor } from "../lib/jobApplicationStatus.js";
 
 export const jobApplicationsRouter = Router();
 
@@ -39,6 +40,7 @@ jobApplicationsRouter.post("/", requireUser, sameOrigin, async (req: AuthedReque
     }
 
     const posting_id = need(trim(req.body.posting_id), "Posting");
+    if (!/^[0-9a-f-]{36}$/i.test(posting_id)) throw new ApiError(404, "Posting not found");
     const cover_message = trim(req.body.cover_message) || null;
 
     const [posting] = await db
@@ -47,6 +49,7 @@ jobApplicationsRouter.post("/", requireUser, sameOrigin, async (req: AuthedReque
         type: jobPostings.type,
         title: jobPostings.title,
         status: jobPostings.status,
+        expires_at: jobPostings.expires_at,
         employer_id: jobPostings.employer_id,
         firm_id: jobPostings.firm_id,
         poster_user_id: jobPostings.poster_user_id,
@@ -59,7 +62,14 @@ jobApplicationsRouter.post("/", requireUser, sameOrigin, async (req: AuthedReque
       .where(and(eq(jobPostings.id, posting_id), isNull(jobPostings.deleted_at)))
       .limit(1);
     if (!posting) throw new ApiError(404, "Posting not found");
-    if (posting.status !== "active") throw new ApiError(400, "This posting is no longer accepting applications");
+    if (posting.status !== "active" || (posting.expires_at && posting.expires_at <= new Date())) {
+      throw new ApiError(400, "This posting is no longer accepting applications");
+    }
+    // Articleship seats are for CA students — a qualified member can't
+    // serve articles.
+    if (posting.type === "articleship" && userRole !== "student") {
+      throw new ApiError(403, "Articleship seats are for CA students");
+    }
 
     const [me] = await db.select({
       name: users.name, email: users.email, phone: users.phone,
@@ -77,17 +87,42 @@ jobApplicationsRouter.post("/", requireUser, sameOrigin, async (req: AuthedReque
       applied_at: new Date().toISOString(),
     };
 
+    // One row per (posting, user). A withdrawn application can be sent
+    // again — revive that row with the current resume instead of failing on
+    // the unique constraint.
+    const [prev] = await db.select({ id: jobApplications.id, status: jobApplications.status })
+      .from(jobApplications)
+      .where(and(eq(jobApplications.posting_id, posting_id), eq(jobApplications.user_id, req.user!.id)))
+      .limit(1);
+    if (prev && prev.status !== "withdrawn") throw new ApiError(409, "You've already applied to this posting");
+
     let row;
     try {
-      [row] = await db.insert(jobApplications).values({
-        posting_id,
-        user_id: req.user!.id,
-        resume_file_id: me.resume_file_id,
-        cover_message,
-        applicant_snapshot,
-      }).returning();
+      if (prev) {
+        [row] = await db.update(jobApplications).set({
+          status: "applied",
+          status_note: null,
+          resume_file_id: me.resume_file_id,
+          cover_message,
+          applicant_snapshot,
+          reviewed_by: null,
+          reviewed_at: null,
+          withdrawn_at: null,
+          created_at: new Date(),
+          updated_at: new Date(),
+        }).where(and(eq(jobApplications.id, prev.id), eq(jobApplications.status, "withdrawn"))).returning();
+        if (!row) throw new ApiError(409, "You've already applied to this posting");
+      } else {
+        [row] = await db.insert(jobApplications).values({
+          posting_id,
+          user_id: req.user!.id,
+          resume_file_id: me.resume_file_id,
+          cover_message,
+          applicant_snapshot,
+        }).returning();
+      }
     } catch (err: any) {
-      // Unique constraint on (posting_id, user_id).
+      // Unique constraint on (posting_id, user_id) — a double-click race.
       if (err?.code === "23505") throw new ApiError(409, "You've already applied to this posting");
       throw err;
     }
@@ -105,8 +140,9 @@ jobApplicationsRouter.post("/", requireUser, sameOrigin, async (req: AuthedReque
     if (posting.poster_user_id) notifyTargets.add(posting.poster_user_id);
 
     const org_name = orgLabel(posting);
-    const applicantsUrlBase = process.env.PUBLIC_APP_URL || "https://nagpur.icai.org";
-    const applicants_url = `${applicantsUrlBase.replace(/\/+$/, "")}/employer/postings#${posting.id}`;
+    // Employer postings → the employer portal; branch/admin postings → the
+    // admin jobs page (admins aren't employer users).
+    const applicants_url = applicantsUrlFor(posting);
     const applicant_phone_line = me.phone ? `\n  Phone: ${me.phone}` : "";
 
     for (const uid of notifyTargets) {
@@ -169,9 +205,11 @@ jobApplicationsRouter.post("/:id/withdraw", requireUser, sameOrigin, async (req:
       .where(and(
         eq(jobApplications.id, String(req.params.id)),
         eq(jobApplications.user_id, req.user!.id),
+        // A final decision (hired / not selected) stays on record.
+        inArray(jobApplications.status, ["applied", "shortlisted", "interview", "offered"]),
       ))
       .returning();
-    if (!row) throw new ApiError(404, "Application not found");
+    if (!row) throw new ApiError(400, "This application can't be withdrawn any more");
     res.json({ ok: true });
   } catch (err) { handleApiError(err, res, next); }
 });

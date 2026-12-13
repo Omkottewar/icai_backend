@@ -11,6 +11,7 @@ import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { notify } from "../lib/notify.js";
 import { storage } from "../lib/storage.js";
 import { JOB_POSTING_FEE_PAISE } from "../lib/jobPostingFees.js";
+import { setApplicationStatus } from "../lib/jobApplicationStatus.js";
 import { buildInitRedirect as buildSabpaisaInit, paiseToRupees as spPaiseToRupees } from "../lib/sabpaisa/client.js";
 
 export const employerRouter = Router();
@@ -282,6 +283,8 @@ employerRouter.post("/postings", sameOrigin, async (req: EmployerRequest, res, n
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        await db.update(payments).set({ status: "failed", updated_at: new Date() })
+          .where(eq(payments.id, payment.id)).catch(() => {});
         throw new ApiError(503, `Online payments are not configured yet (${msg}). Please contact the branch office.`);
       }
 
@@ -368,6 +371,8 @@ employerRouter.post("/postings/:id/pay", sameOrigin, async (req: EmployerRequest
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        await db.update(payments).set({ status: "failed", updated_at: new Date() })
+          .where(eq(payments.id, payment.id)).catch(() => {});
         throw new ApiError(503, `Online payments are not configured yet (${msg}).`);
       }
 
@@ -405,6 +410,20 @@ employerRouter.post("/postings/:id/pay", sameOrigin, async (req: EmployerRequest
 employerRouter.patch("/postings/:id", sameOrigin, async (req: EmployerRequest, res, next) => {
   try {
     const parsed = parsePostingBody(req.body);
+    const [cur] = await db.select({ type: jobPostings.type, status: jobPostings.status })
+      .from(jobPostings)
+      .where(and(
+        eq(jobPostings.id, String(req.params.id)),
+        eq(jobPostings.employer_id, req.employer!.id),
+        isNull(jobPostings.deleted_at),
+      ))
+      .limit(1);
+    if (!cur) throw new ApiError(404, "Posting not found");
+    // The fee depends on the type (articleship ₹500, job/assignment ₹1,000),
+    // so the type is fixed once the posting is created.
+    if (parsed.type !== cur.type) {
+      throw new ApiError(400, "The posting type can't be changed. Close this posting and create a new one.");
+    }
     const [row] = await db.update(jobPostings)
       .set({ ...parsed, updated_at: new Date() })
       .where(and(
@@ -465,19 +484,6 @@ async function assertPostingBelongsToEmployer(postingId: string, employerId: str
   if (!p) throw new ApiError(404, "Posting not found");
 }
 
-const APPLICATION_STATUSES = [
-  "applied", "shortlisted", "interview", "offered", "hired", "rejected", "withdrawn",
-] as const;
-const STATUS_LABEL: Record<typeof APPLICATION_STATUSES[number], string> = {
-  applied:     "Received",
-  shortlisted: "Shortlisted",
-  interview:   "Interview scheduled",
-  offered:     "Offered",
-  hired:       "Hired",
-  rejected:    "Not selected",
-  withdrawn:   "Withdrawn",
-};
-
 // ─── GET /api/employer/postings/:id/applicants ───────────────────────────
 employerRouter.get("/postings/:id/applicants", async (req: EmployerRequest, res, next) => {
   try {
@@ -537,64 +543,13 @@ employerRouter.get("/applications/:appId/resume", async (req: EmployerRequest, r
 // fires job_application_status_changed to the applicant.
 employerRouter.patch("/applications/:appId", sameOrigin, async (req: EmployerRequest, res, next) => {
   try {
-    const status = trim(req.body.status);
-    if (!APPLICATION_STATUSES.includes(status as any)) {
-      throw new ApiError(400, "Invalid status");
-    }
-    const status_note = trim(req.body.status_note) || null;
-
-    const [existing] = await db
-      .select({
-        id: jobApplications.id,
-        posting_id: jobApplications.posting_id,
-        user_id: jobApplications.user_id,
-        prev_status: jobApplications.status,
-        posting_employer_id: jobPostings.employer_id,
-        posting_title: jobPostings.title,
-        firm_name: sql<string>`(SELECT name FROM firms WHERE id = ${jobPostings.firm_id})`,
-        employer_name: sql<string>`(SELECT company_name FROM employers WHERE id = ${jobPostings.employer_id})`,
-      })
-      .from(jobApplications)
-      .leftJoin(jobPostings, eq(jobPostings.id, jobApplications.posting_id))
-      .where(eq(jobApplications.id, String(req.params.appId)))
-      .limit(1);
-
-    if (!existing || existing.posting_employer_id !== req.employer!.id) {
-      throw new ApiError(404, "Application not found");
-    }
-
-    const [row] = await db.update(jobApplications)
-      .set({
-        status: status as any,
-        status_note,
-        reviewed_by: req.user!.id,
-        reviewed_at: new Date(),
-        updated_at: new Date(),
-      })
-      .where(eq(jobApplications.id, String(req.params.appId)))
-      .returning();
-
-    // Fire notification if status actually changed (idempotent PATCHes
-    // shouldn't blast the applicant with duplicate emails).
-    if (existing.prev_status !== status) {
-      const applicationsUrl = (process.env.PUBLIC_APP_URL || "https://nagpur.icai.org").replace(/\/+$/, "")
-        + "/dashboard#my-applications";
-      const org_name = existing.firm_name || existing.employer_name || "ICAI Nagpur";
-      const status_note_block = status_note ? `Note from the employer:\n  ${status_note}\n\n` : "";
-      await notify({
-        user_id: existing.user_id,
-        template_key: "job_application_status_changed",
-        link_url: applicationsUrl,
-        vars: {
-          posting_title: existing.posting_title,
-          org_name,
-          status_label: STATUS_LABEL[status as keyof typeof STATUS_LABEL] ?? status,
-          status_note_block,
-          application_url: applicationsUrl,
-        },
-      });
-    }
-
+    const row = await setApplicationStatus({
+      appId: String(req.params.appId),
+      status: trim(req.body.status),
+      note: trim(req.body.status_note) || null,
+      reviewerId: req.user!.id,
+      canAccess: (p) => p.employer_id === req.employer!.id,
+    });
     res.json({ item: row });
   } catch (err) { handleApiError(err, res, next); }
 });

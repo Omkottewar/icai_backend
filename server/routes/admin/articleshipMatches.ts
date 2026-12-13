@@ -10,6 +10,8 @@ import { logAudit, saveVersion, actorFromReq } from "../../lib/audit.js";
 
 export const articleshipMatchesAdminRouter = Router();
 
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+
 const STATUSES = ["submitted", "matched", "placed", "cancelled"] as const;
 type Status = typeof STATUSES[number];
 
@@ -199,8 +201,14 @@ articleshipMatchesAdminRouter.get("/firms/search", async (req, res, next) => {
 articleshipMatchesAdminRouter.post("/:id/recommend", async (req: AuthedRequest, res, next) => {
   try {
     const id = need(trim(req.params.id), "Match ID");
-    const recommended = Array.isArray(req.body?.recommended_firm_ids) ? req.body.recommended_firm_ids : null;
-    if (!recommended || recommended.length === 0) throw new ApiError(400, "Provide at least one recommended firm");
+    const raw = Array.isArray(req.body?.recommended_firm_ids) ? req.body.recommended_firm_ids : null;
+    if (!raw || raw.length === 0) throw new ApiError(400, "Provide at least one recommended firm");
+    const asked = Array.from(new Set(raw.map((x: unknown) => trim(x)).filter((x: string) => UUID_RE.test(x)))) as string[];
+    const known = asked.length
+      ? (await db.select({ id: firms.id }).from(firms).where(and(inArray(firms.id, asked), isNull(firms.deleted_at)))).map((f) => f.id)
+      : [];
+    if (known.length !== raw.length) throw new ApiError(400, "One or more of the chosen firms no longer exist — refresh and pick again");
+    const recommended = known;
     const notes = trim(req.body?.notes) || null;
 
     // Capture the prior state for the audit-log entry so we can render
@@ -213,11 +221,16 @@ articleshipMatchesAdminRouter.post("/:id/recommend", async (req: AuthedRequest, 
         status: "matched",
         recommended_firm_ids: recommended,
         notes,
+        // A fresh shortlist re-opens the student's decision.
+        student_declined_at: null,
+        student_confirmed_at: null,
         updated_at: new Date(),
       })
-      .where(and(eq(articleshipMatches.id, id), eq(articleshipMatches.status, "submitted")))
+      // New request, or a revised shortlist (e.g. after the student said
+      // none of the first firms worked out).
+      .where(and(eq(articleshipMatches.id, id), inArray(articleshipMatches.status, ["submitted", "matched"])))
       .returning();
-    if (!row) throw new ApiError(404, "Match not found or not in submitted state");
+    if (!row) throw new ApiError(404, "Request not found, or it's already placed or cancelled");
 
     // Audit + version snapshot. Non-fatal — a broken audit table won't
     // roll back the recommendation.
@@ -259,7 +272,7 @@ articleshipMatchesAdminRouter.post("/:id/recommend", async (req: AuthedRequest, 
       const firmNamesCsv = firmRows.map((f) => f.name).join(", ");
 
       const base = (process.env.PUBLIC_APP_URL || process.env.VITE_PUBLIC_APP_URL || "https://nagpur.icai.org").replace(/\/+$/, "");
-      const dashboardUrl = `${base}/dashboard#articleship`;
+      const dashboardUrl = `${base}/dashboard#requests`; // student dashboard tab with the articleship card
       // Pre-compute pluralised label + optional "Notes from WICASA" line
       // since our notify() renderer only substitutes {{plain_vars}} —
       // no conditional / pluralisation logic in templates.
@@ -294,6 +307,9 @@ articleshipMatchesAdminRouter.post("/:id/placed", async (req, res, next) => {
   try {
     const id = need(trim(req.params.id), "Match ID");
     const placed_firm_id = need(trim(req.body?.placed_firm_id), "Placed firm ID");
+    if (!UUID_RE.test(placed_firm_id)) throw new ApiError(400, "Unknown firm");
+    const [firm] = await db.select({ id: firms.id }).from(firms).where(eq(firms.id, placed_firm_id)).limit(1);
+    if (!firm) throw new ApiError(400, "Unknown firm");
 
     const [row] = await db.update(articleshipMatches)
       .set({

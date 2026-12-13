@@ -25,7 +25,7 @@
 
 import { Router } from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
-import { and, desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { db } from "../../db/client.js";
 import { articleshipMatches, events, files, firms } from "../../schema/index.js";
@@ -33,6 +33,7 @@ import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { storage } from "../lib/storage.js";
+import { notify } from "../lib/notify.js";
 
 export const articleshipMatchesRouter = Router();
 
@@ -47,12 +48,13 @@ const submissionLimiter = rateLimit({
   standardHeaders: "draft-7",
   legacyHeaders: false,
   windowMs: 60 * 60 * 1000,
-  limit: 2,
+  // Re-submitting now edits the open request, so allow a few edits an hour.
+  limit: 5,
   // ipKeyGenerator normalises IPv6 to a /64 bucket for correct dedup.
   keyGenerator: (req: any) => req.user?.id ?? ipKeyGenerator(req.ip),
   message: {
     error: "rate_limited",
-    message: "You've submitted an articleship form recently. Please wait an hour before another submission.",
+    message: "You've updated your articleship preferences several times recently. Please wait an hour and try again.",
   },
 });
 
@@ -126,8 +128,7 @@ articleshipMatchesRouter.post("/", sameOrigin, requireUser, submissionLimiter, a
       if (!ev) throw new ApiError(400, "Invalid seminar event");
     }
 
-    const [row] = await db.insert(articleshipMatches).values({
-      student_user_id: user.id,
+    const prefs = {
       seminar_event_id,
       preferred_specialisations,
       preferred_location,
@@ -135,8 +136,38 @@ articleshipMatchesRouter.post("/", sameOrigin, requireUser, submissionLimiter, a
       expected_stipend_paise,
       cv_file_id,
       notes,
-      status: "submitted",
-    }).returning();
+    };
+
+    // One open request per student. Re-submitting (the dashboard's
+    // "Update preferences") edits the open request instead of adding a
+    // duplicate to WICASA's queue. A shortlist the student said didn't work
+    // out goes back to the queue with the new preferences.
+    const [open] = await db.select({
+      id: articleshipMatches.id,
+      status: articleshipMatches.status,
+      student_declined_at: articleshipMatches.student_declined_at,
+    })
+      .from(articleshipMatches)
+      .where(and(
+        eq(articleshipMatches.student_user_id, user.id),
+        inArray(articleshipMatches.status, ["submitted", "matched"]),
+      ))
+      .orderBy(desc(articleshipMatches.created_at))
+      .limit(1);
+    if (open?.status === "matched" && !open.student_declined_at) {
+      throw new ApiError(409, "WICASA has already shortlisted firms for you. Mark on your dashboard whether one worked out before changing your preferences.");
+    }
+    if (open) {
+      const [row] = await db.update(articleshipMatches)
+        .set({ ...prefs, status: "submitted", updated_at: new Date() })
+        .where(eq(articleshipMatches.id, open.id))
+        .returning();
+      return res.json({ item: row, updated: true });
+    }
+
+    const [row] = await db.insert(articleshipMatches)
+      .values({ student_user_id: user.id, ...prefs, status: "submitted" })
+      .returning();
 
     res.status(201).json({ item: row });
   } catch (err) { handleApiError(err, res, next); }
@@ -266,9 +297,11 @@ articleshipMatchesRouter.post("/:id/cancel", sameOrigin, requireUser, async (req
       .where(and(
         eq(articleshipMatches.id, id),
         eq(articleshipMatches.student_user_id, user.id),
+        // A confirmed placement stays on record.
+        inArray(articleshipMatches.status, ["submitted", "matched"]),
       ))
       .returning();
-    if (!row) throw new ApiError(404, "Submission not found");
+    if (!row) throw new ApiError(404, "Submission not found or already closed");
     res.json({ item: row });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -315,6 +348,22 @@ articleshipMatchesRouter.post("/:id/confirm-placement", sameOrigin, requireUser,
       .where(eq(articleshipMatches.id, id))
       .returning();
 
+    // Tell WICASA so they can update their records (in-app).
+    try {
+      const [firm] = await db.select({ name: firms.name }).from(firms).where(eq(firms.id, placed_firm_id)).limit(1);
+      for (const uid of await wicasaReviewerIds()) {
+        await notify({
+          user_id: uid,
+          template_key: "articleship_match_placement_confirmed",
+          link_url: "/admin/articleship-matches",
+          vars: { student_name: user.name ?? "A student", firm_name: firm?.name ?? "a recommended firm" },
+        });
+      }
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error("[articleship-matches] placement notify failed", e);
+    }
+
     res.json({ item: updated });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -328,13 +377,14 @@ articleshipMatchesRouter.post("/:id/decline-shortlist", sameOrigin, requireUser,
   try {
     const user = req.user!;
     const id = need(trim(req.params.id), "Submission ID");
-    const notes = trim(req.body?.notes) || null;
+    const reason = trim(req.body?.notes).slice(0, 500);
 
     const [row] = await db.update(articleshipMatches)
       .set({
         student_declined_at: new Date(),
         student_confirmed_at: null,
-        notes,
+        // Keep WICASA's notes; add the student's reason underneath.
+        ...(reason ? { notes: sql`concat_ws(E'\n', ${articleshipMatches.notes}, ${"Student: " + reason}::text)` } : {}),
         updated_at: new Date(),
       })
       .where(and(
@@ -347,3 +397,16 @@ articleshipMatchesRouter.post("/:id/decline-shortlist", sameOrigin, requireUser,
     res.json({ item: row });
   } catch (err) { handleApiError(err, res, next); }
 });
+
+/** Admins + the WICASA committee chairman — who reviews articleship requests. */
+async function wicasaReviewerIds(): Promise<string[]> {
+  const rows = (await db.execute(sql`
+    SELECT DISTINCT ura.user_id
+    FROM user_role_assignments ura
+    JOIN roles r ON r.id = ura.role_id
+    JOIN users u ON u.id = ura.user_id AND u.deleted_at IS NULL
+    LEFT JOIN committees c ON c.id = ura.scope_committee_id
+    WHERE (ura.effective_to IS NULL OR ura.effective_to >= CURRENT_DATE)
+      AND (r.code = 'admin' OR (r.code = 'committee_chairman' AND upper(c.code) = 'WICASA'))`)) as unknown as Array<{ user_id: string }>;
+  return rows.map((r) => r.user_id);
+}
