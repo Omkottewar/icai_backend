@@ -69,6 +69,9 @@ import { speakerEventsRouter } from "./routes/speakerEvents.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { sabpaisaPaymentsRouter } from "./routes/payments-sabpaisa.js";
 import { ensureTestAccountsColumn } from "./lib/testAccounts.js";
+import { mediaRouter } from "./routes/media.js";
+import { PRIVATE_FOLDERS, publicStoragePrefix } from "./lib/storage.js";
+import { migratePrivateFiles } from "./lib/privateFilesMigration.js";
 
 const app = express();
 
@@ -121,9 +124,39 @@ app.use("/api/payments", express.json({ limit: "100kb" }));
 app.use(express.json({ limit: "2mb" }));
 app.use(cookieParser());
 
+// Public storage links in API responses are rewritten from the Supabase
+// address to /media/<path> on our own domain (Vercel proxies /media to the
+// public bucket), so pages don't show the storage project address and the
+// storage provider can change later without breaking links. Applies to
+// stored URLs too (site content photos etc.). Server-side uses (emails,
+// AI ingest) keep the absolute address. MEDIA_URL_BASE overrides "/media".
+const MEDIA_BASE = (process.env.MEDIA_URL_BASE || "/media").replace(/\/+$/, "") + "/";
+app.use((_req, res, next) => {
+  const prefix = publicStoragePrefix();
+  if (!prefix) return next();
+  const original = res.json.bind(res);
+  res.json = (body: unknown) => {
+    const text = JSON.stringify(body);
+    if (typeof text !== "string" || !text.includes(prefix)) return original(body);
+    if (!res.get("Content-Type")) res.type("application/json");
+    return res.send(text.split(prefix).join(MEDIA_BASE));
+  };
+  next();
+});
+
+// Private files — streamed after checking a signed, expiring link.
+app.use("/api/media", mediaRouter);
+
 // Serve uploaded banners/certificates. Local-disk-backed for the MVP;
 // swap for Supabase Storage signed URLs later without changing the public
 // /uploads/<bucket>/<file> URL shape.
+// Local-disk mode: private folders are never served as static files — they
+// go through /api/media like on Supabase.
+app.use("/uploads", (req, res, next) => {
+  const first = req.path.replace(/^\/+/, "").split("/")[0];
+  if ((PRIVATE_FOLDERS as readonly string[]).includes(first)) { res.status(404).end(); return; }
+  next();
+});
 app.use("/uploads", express.static(join(process.cwd(), "uploads"), {
   maxAge: "1d",
   fallthrough: false,
@@ -355,6 +388,13 @@ startJobAlertsCron();
 // Payment reconciliation — 30-minute tick that checks SabPaisa payments
 // stuck in `pending` for over an hour via Transaction Enquiry.
 startPaymentReconciliationCron();
+
+// One-off: move personal documents out of the public storage bucket (see
+// lib/privateFilesMigration.ts). Runs once, in the background, a minute
+// after boot so it never delays startup.
+setTimeout(() => {
+  migratePrivateFiles().catch((e) => console.error("[private-files] migration failed:", e));
+}, 60_000).unref?.();
 
 // Boot-time notification system sanity check — confirms every template
 // key referenced in code exists + is enabled in DB, and flags missing

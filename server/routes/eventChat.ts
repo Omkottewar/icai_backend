@@ -33,6 +33,7 @@ import { signChatTicket } from "../auth/jwt.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { broadcast, roomSize } from "../lib/eventChatRooms.js";
 import { storage } from "../lib/storage.js";
+import { sendStoredFile } from "./media.js";
 import { loadUserPermissions } from "../auth/permissions.js";
 import {
   RATE_LIMITS, checkRate,
@@ -531,20 +532,27 @@ eventChatRouter.post("/:id/chat/channels/:cid/messages", requireUser, async (req
     const cid = need(trim(req.params.cid), "Channel ID");
     const body = trim(req.body?.body);
     const parent_post_id = trim(req.body?.parent_post_id) || null;
-    const attachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     const mention_user_ids = Array.isArray(req.body?.mention_user_ids)
       ? req.body.mention_user_ids.filter((v: unknown) => typeof v === "string")
       : [];
     const client_id = trim(req.body?.client_id) || null;
 
-    if (!body && attachments.length === 0) {
+    if (!body && rawAttachments.length === 0) {
       throw new ApiError(400, "Either body or at least one attachment is required");
     }
     if (body.length > MAX_MESSAGE) {
       throw new ApiError(400, `Message exceeds ${MAX_MESSAGE} characters`);
     }
-    if (attachments.length > 5) {
+    if (rawAttachments.length > 5) {
       throw new ApiError(400, "Up to 5 attachments per message");
+    }
+    // Attachments are rebuilt from our own files table — only chat uploads
+    // by this user — and point at the access-checked chat file route. The
+    // client can't inject arbitrary links or another person's file.
+    const attachments = await normalizeChatAttachments(eventId, req.user!.id, rawAttachments);
+    if (!body && attachments.length === 0) {
+      throw new ApiError(400, "That attachment is no longer available — upload it again");
     }
 
     // Speaker fast-path: a user listed in event_speakers for THIS event
@@ -1167,7 +1175,7 @@ eventChatRouter.post("/:id/chat/upload", requireUser, async (req: AuthedRequest,
       name:        row.name,
       mime_type:   row.mime_type,
       size_bytes:  row.size_bytes,
-      url:         storage().url(storage_path),
+      url:         chatFileUrl(eventId, row.id),
     });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -1554,3 +1562,39 @@ eventChatRouter.patch("/:id/chat/reports/:reportId", requireUser, async (req: Au
 // Re-export the seed helper for any future server-side path that wants to
 // drop a system message into an event chat (e.g. registration confirmations).
 export { ensureChannelsForEvent };
+
+// ─── Chat attachments (private) ─────────────────────────────────────────
+// Chat files live in the private storage bucket. They are opened through
+// this route, which checks the viewer may use the event's chat — so a link
+// copied out of the chat is useless to anyone who isn't part of it.
+function chatFileUrl(eventId: string, fileId: string): string {
+  return `/api/events/${eventId}/chat/files/${fileId}`;
+}
+
+async function normalizeChatAttachments(eventId: string, userId: string, raw: unknown[]) {
+  const ids = raw
+    .map((a: any) => (typeof a?.id === "string" ? a.id : ""))
+    .filter((id) => /^[0-9a-f-]{36}$/i.test(id));
+  if (ids.length === 0) return [];
+  const rows = await db.select({
+    id: files.id, name: files.name, mime_type: files.mime_type, size_bytes: files.size_bytes,
+    storage_path: files.storage_path, uploaded_by: files.uploaded_by,
+  }).from(files).where(inArray(files.id, ids));
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  return ids
+    .map((id) => byId.get(id))
+    .filter((f): f is NonNullable<typeof f> => !!f && f.uploaded_by === userId && f.storage_path.startsWith("chat/"))
+    .map((f) => ({ id: f.id, name: f.name, mime_type: f.mime_type, size_bytes: f.size_bytes, url: chatFileUrl(eventId, f.id) }));
+}
+
+eventChatRouter.get("/:id/chat/files/:fileId", requireUser, async (req: AuthedRequest, res, next) => {
+  try {
+    const eventId = String(req.params.id);
+    const fileId = String(req.params.fileId);
+    if (!/^[0-9a-f-]{36}$/i.test(fileId)) throw new ApiError(404, "File not found");
+    await assertRegistered(req.user!.id, eventId);
+    const [f] = await db.select({ storage_path: files.storage_path }).from(files).where(eq(files.id, fileId)).limit(1);
+    if (!f || !f.storage_path.startsWith("chat/")) throw new ApiError(404, "File not found");
+    await sendStoredFile(res, f.storage_path, { download: req.query.download === "1" });
+  } catch (err) { handleApiError(err, res, next); }
+});
