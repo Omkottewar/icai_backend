@@ -1,6 +1,6 @@
 import { eq } from "drizzle-orm";
 import { db } from "../../db/client.js";
-import { users } from "../../schema/index.js";
+import { users, employerUsers } from "../../schema/index.js";
 import { loadUserPermissions } from "./permissions.js";
 
 // Roles whose primary daily workflow is the admin console, not the member
@@ -49,7 +49,13 @@ export async function getPostLoginPath(userId: string, isNew: boolean): Promise<
     if (row?.primary_role === "guest") return "/my-speaker-events";
     // Employers have their own console — the member dashboard shows them
     // student quick actions and an empty "SRO No." line.
-    if (row?.primary_role === "employer" && !isNew) return "/employer";
+    // An employer without a company profile (skipped onboarding) finishes
+    // that step first — the employer console needs it.
+    if (row?.primary_role === "employer" && !isNew) {
+      const [link] = await db.select({ id: employerUsers.employer_id }).from(employerUsers)
+        .where(eq(employerUsers.user_id, userId)).limit(1);
+      return link ? "/employer" : "/onboarding";
+    }
 
     if (isNew) return "/onboarding";
 
