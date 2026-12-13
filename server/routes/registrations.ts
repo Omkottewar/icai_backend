@@ -457,6 +457,12 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
         });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
+        // Don't leave a dangling pending row — it would block the user with
+        // "Payment under review" for 15 minutes.
+        await db.update(payments)
+          .set({ status: "failed", updated_at: new Date() })
+          .where(eq(payments.id, payment.id))
+          .catch(() => {});
         throw new ApiError(503, `Online payments are not configured yet (${msg}). Please contact the branch office.`);
       }
 
