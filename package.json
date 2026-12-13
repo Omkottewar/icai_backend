@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch server/index.ts",
-    "start": "tsx server/index.ts",
+    "build": "esbuild server/index.ts --bundle --platform=node --format=esm --packages=external --target=node22 --sourcemap --outfile=dist/server.mjs --log-level=warning",
+    "start": "node --enable-source-maps dist/server.mjs",
+    "start:ts": "tsx server/index.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "node scripts/run-migrations.mjs",
     "db:migrate:status": "node scripts/run-migrations.mjs --status",

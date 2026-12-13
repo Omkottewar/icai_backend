@@ -13,10 +13,24 @@ primary_region = 'sin'
   # Keep at least one machine warm — kills the ~2s cold-start on the first
   # request after idle. Auto-start still spins up additional machines on
   # burst load; auto-stop retires them when the burst clears.
-  auto_stop_machines = 'stop'
+  # 'suspend' (not 'stop'): an idle machine is frozen in memory and
+  # resumes in well under a second when traffic arrives, instead of a full
+  # cold boot.
+  auto_stop_machines = 'suspend'
   auto_start_machines = true
   min_machines_running = 1
   processes = ['app']
+
+  # Only send visitors to a machine once the app answers. Without this Fly
+  # routed requests to a machine still booting,
+  # giving "instance refused connection" errors — broken images and failed
+  # requests during every deploy and every auto-start.
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "15s"
+    timeout = "5s"
+    method = "GET"
+    path = "/api/health"
 
 [[vm]]
   # Bumped from 512mb/1cpu — the previous size left no headroom for a
