@@ -1048,7 +1048,10 @@ async function adminReviewerIds(branchId: string | null): Promise<string[]> {
 // waitlist transparently for free events when capacity is full, so this
 // route exists primarily for paid events where the UI surfaces "Join
 // waitlist" as a distinct CTA (no payment until promoted).
-registrationsRouter.post("/:slug/waitlist", bookingWriteLimiter, requireUser, async (req: AuthedRequest, res, next) => {
+// Works for signed-in users and for members verified by membership number
+// (no sign-in) — the booking popup checks first whether they already have a
+// seat (e.g. "pay at venue" still due) and only offers the waitlist if not.
+registrationsRouter.post("/:slug/waitlist", bookingWriteLimiter, requireUserOrGuest, async (req: GuestAwareRequest, res, next) => {
   try {
     const user = req.user!;
     const slug = need(trim(req.params.slug), "Event slug");
@@ -1070,15 +1073,25 @@ registrationsRouter.post("/:slug/waitlist", bookingWriteLimiter, requireUser, as
         isNull(eventRegistrations.deleted_at),
       ))
       .limit(1);
-    if (existing) {
-      throw new ApiError(409, `You are already ${existing.status} for this event`);
+    if (existing && existing.status !== "cancelled") {
+      throw new ApiError(409, existing.status === "waitlisted"
+        ? "You're already on the waitlist for this event."
+        : "You're already registered for this event.");
     }
 
-    const [row] = await db.insert(eventRegistrations).values({
-      event_id: event.id,
-      user_id: user.id,
-      status: "waitlisted",
-    }).returning();
+    // Someone who cancelled earlier can join the waitlist again.
+    const phone = trim(req.body?.phone);
+    if (phone && /^\+?\d[\d\s-]{7,}$/.test(phone) && phone !== user.phone) {
+      await db.update(users).set({ phone, updated_at: new Date() }).where(eq(users.id, user.id));
+    }
+    const [row] = existing
+      ? await db.update(eventRegistrations).set({ status: "waitlisted", payment_id: null, registered_at: new Date() })
+          .where(eq(eventRegistrations.id, existing.id)).returning()
+      : await db.insert(eventRegistrations).values({
+          event_id: event.id,
+          user_id: user.id,
+          status: "waitlisted",
+        }).returning();
 
     res.status(201).json({ registration: row, waitlisted: true });
   } catch (err) { handleApiError(err, res, next); }
