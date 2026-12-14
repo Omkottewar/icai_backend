@@ -211,7 +211,7 @@ export async function collectVenuePayment(paymentId: string, mode: string, refer
 
 type ActiveSeat = { id: string; user_id: string };
 
-async function activeVenueSeats(venuePaymentId: string): Promise<ActiveSeat[]> {
+export async function activeVenueSeats(venuePaymentId: string): Promise<ActiveSeat[]> {
   return db.select({ id: eventRegistrations.id, user_id: eventRegistrations.user_id })
     .from(eventRegistrations)
     .where(and(
@@ -223,7 +223,7 @@ async function activeVenueSeats(venuePaymentId: string): Promise<ActiveSeat[]> {
 
 // Amount still due for the seats that are active (a seat cancelled since
 // booking isn't charged).
-function amountForSeats(venue: typeof payments.$inferSelect, seats: ActiveSeat[]): number {
+export function amountForSeats(venue: typeof payments.$inferSelect, seats: ActiveSeat[]): number {
   const meta = (venue.metadata ?? {}) as Record<string, any>;
   const booked = Number(meta.seat_count) || seats.length;
   if (seats.length >= booked) return venue.amount_paise;

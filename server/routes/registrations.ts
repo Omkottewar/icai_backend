@@ -15,6 +15,7 @@ import { memberProfiles } from "../../schema/index.js";
 import { getEventOptions } from "../lib/eventOptions.js";
 import { isNonMemberRole } from "../lib/memberStatus.js";
 import { alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
+import { activeVenueSeats, amountForSeats, createVenueOnlinePayment } from "../lib/payAtVenue.js";
 
 // IST formatter used in notification copy. The events themselves store UTC;
 // users expect to see local time.
@@ -163,6 +164,107 @@ registrationsRouter.get("/my-registrations", requireUser, async (req: AuthedRequ
 //                   browser POSTs to SabPaisa. The event_registrations row
 //                   is created later by payments/confirm.ts once SabPaisa
 //                   confirms via the callback / Transaction Enquiry.
+// ─── Already booked? (for the booking popup) ────────────────────────────
+// After a member verifies (login or membership-number code), the popup asks
+// whether they already have a seat. A seat booked with "Pay at venue" that
+// is still unpaid can be paid online right there — no email, no login.
+async function myBookingFor(userId: string, slug: string) {
+  const [event] = await db.select({ id: events.id, starts_at: events.starts_at, status: events.status })
+    .from(events).where(and(eq(events.slug, slug), isNull(events.deleted_at))).limit(1);
+  if (!event) throw new ApiError(404, "Event not found");
+  const [reg] = await db.select({
+    status: eventRegistrations.status,
+    payment_id: eventRegistrations.payment_id,
+    booked_by_user_id: eventRegistrations.booked_by_user_id,
+  }).from(eventRegistrations)
+    .where(and(
+      eq(eventRegistrations.event_id, event.id),
+      eq(eventRegistrations.user_id, userId),
+      isNull(eventRegistrations.deleted_at),
+      inArray(eventRegistrations.status, ["registered", "waitlisted", "attended"]),
+    )).limit(1);
+  if (!reg) return { event, booking: null };
+  const [p] = reg.payment_id ? await db.select().from(payments).where(eq(payments.id, reg.payment_id)).limit(1) : [];
+  const [booker] = reg.booked_by_user_id
+    ? await db.select({ name: users.name }).from(users).where(eq(users.id, reg.booked_by_user_id)).limit(1)
+    : [];
+  let payment: "free" | "paid" | "venue_due" | "pending" = "free";
+  let venue: { payment_id: string; amount_paise: number; seats: number; payer_is_me: boolean } | null = null;
+  if (p) {
+    if (p.provider === "pay_at_venue" && p.status === "pending") {
+      const seats = await activeVenueSeats(p.id);
+      payment = "venue_due";
+      venue = { payment_id: p.id, amount_paise: seats.length ? amountForSeats(p, seats) : p.amount_paise, seats: seats.length, payer_is_me: p.payer_user_id === userId };
+    } else if (p.status === "success") payment = "paid";
+    else payment = "pending";
+  }
+  return {
+    event,
+    booking: {
+      status: reg.status,
+      payment,
+      booked_by_name: booker?.name ?? null,
+      venue_due: venue,
+      can_pay_online: Boolean(venue?.payer_is_me) && event.status === "published" && event.starts_at > new Date(),
+    },
+  };
+}
+
+registrationsRouter.get("/:slug/my-booking", requireUserOrGuest, async (req: GuestAwareRequest, res, next) => {
+  try {
+    const { booking } = await myBookingFor(req.user!.id, trim(req.params.slug));
+    if (!booking) return res.json({ booking: null });
+    const { venue_due, ...rest } = booking;
+    res.json({ booking: { ...rest, amount_paise: venue_due?.amount_paise ?? null, seats: venue_due?.seats ?? null, payer_is_me: venue_due?.payer_is_me ?? null } });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// Pay online now for the caller's own unpaid "pay at venue" booking.
+registrationsRouter.post("/:slug/pay-venue-due", bookingWriteLimiter, requireUserOrGuest, async (req: GuestAwareRequest, res, next) => {
+  try {
+    const user = req.user!;
+    const { booking } = await myBookingFor(user.id, trim(req.params.slug));
+    if (!booking) throw new ApiError(404, "You don't have a booking for this event.");
+    if (booking.payment === "paid") throw new ApiError(400, "Your booking is already paid.");
+    if (!booking.venue_due) throw new ApiError(400, "Nothing is due on your booking.");
+    if (!booking.venue_due.payer_is_me) throw new ApiError(403, `Your seat was booked by ${booking.booked_by_name || "someone else"} — they can pay for it.`);
+    if (!booking.can_pay_online) throw new ApiError(400, "Online payment is closed for this event — please pay at the venue.");
+    const payer = { name: user.name ?? "", email: user.email ?? "", phone: trim(req.body?.phone) || user.phone || "" };
+    const { payment, event, seats } = await createVenueOnlinePayment(booking.venue_due.payment_id, user.id, payer);
+    let built;
+    try {
+      built = buildSabpaisaInit({
+        payment_id:   payment.id,
+        amountRupees: spPaiseToRupees(payment.amount_paise),
+        payerName:    payer.name,
+        payerEmail:   payer.email,
+        payerPhone:   payer.phone,
+        notes: { purpose: "event_registration", ref_id: event.id, event_slug: event.slug },
+      });
+    } catch {
+      await db.update(payments).set({ status: "failed", updated_at: new Date() }).where(eq(payments.id, payment.id)).catch(() => {});
+      throw new ApiError(503, "Online payment isn't available right now. You can still pay at the venue.");
+    }
+    await db.update(payments).set({ client_txn_id: built.clientTxnId, updated_at: new Date() }).where(eq(payments.id, payment.id));
+    res.json({
+      paid: true,
+      payment_id:   payment.id,
+      view_token:   signPaymentViewToken(payment.id),
+      amount_paise: payment.amount_paise,
+      seat_count:   seats,
+      provider:     "sabpaisa",
+      event:        { title: event.title, slug: event.slug },
+      sabpaisa: {
+        action:       built.redirect.action,
+        clientCode:   built.redirect.clientCode,
+        encData:      built.redirect.encData,
+        amount_paise: payment.amount_paise,
+        currency:     "INR",
+      },
+    });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
 registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGuest, async (req: GuestAwareRequest, res, next) => {
   try {
     const user = req.user!;

@@ -38,7 +38,7 @@ if (SEND && !process.env.RESEND_API_KEY && !process.env.BREVO_API_KEY) {
 const APP_URL = (process.env.APP_URL || "https://nagpur.icai.org").replace(/\/$/, "");
 const FROM = process.env.EMAIL_FROM || "ICAI Nagpur <no-reply@icainagpur.in>";
 
-const sql = postgres(url, { max: 2, prepare: false });
+const sql = postgres(url, { max: 2, prepare: false, onnotice: () => {} });
 
 function parseFrom(from) {
   const m = from.match(/^\s*(.*?)\s*<([^>]+)>\s*$/);

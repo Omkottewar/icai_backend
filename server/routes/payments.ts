@@ -22,6 +22,7 @@ import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { requireUser, optionalUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { signPaymentViewToken, verifyPaymentViewToken } from "../lib/memberGuest.js";
 import { bookPayAtVenue, getPayAtVenue, listVenueDues, createVenueOnlinePayment } from "../lib/payAtVenue.js";
+import { verifyVenuePayToken, venueLinkDetails } from "../lib/venuePayLink.js";
 import { enquireTransaction, amountMatches } from "../lib/sabpaisa/client.js";
 import { bookingWriteLimiter } from "../middleware/rateLimit.js";
 import { confirmPaymentAndFulfil, markPaymentFailed } from "../lib/payments/confirm.js";
@@ -203,6 +204,64 @@ paymentsRouter.post("/:id/pay-at-venue", bookingWriteLimiter, optionalUser, asyn
 paymentsRouter.get("/venue-dues", requireUser, async (req: AuthedRequest, res, next) => {
   try {
     res.json({ rows: await listVenueDues(req.user!.id) });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── Pay-now links for pay-at-venue bookings (no login) ──────────────────
+// The emailed link /pay/venue?t=<token> names one pay-at-venue payment.
+//   GET  /api/payments/venue-link/:token       booking details + state
+//   POST /api/payments/venue-link/:token/pay   SabPaisa checkout for it
+paymentsRouter.get("/venue-link/:token", async (req, res, next) => {
+  try {
+    const id = verifyVenuePayToken(String(req.params.token ?? ""));
+    if (!id) throw new ApiError(404, "This payment link is invalid or has expired.");
+    const d = await venueLinkDetails(id);
+    if (!d) throw new ApiError(404, "This payment link is invalid or has expired.");
+    const { payer_user_id: _p, ...rest } = d;
+    res.json(rest);
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+paymentsRouter.post("/venue-link/:token/pay", bookingWriteLimiter, async (req, res, next) => {
+  try {
+    const id = verifyVenuePayToken(String(req.params.token ?? ""));
+    if (!id) throw new ApiError(404, "This payment link is invalid or has expired.");
+    const d = await venueLinkDetails(id);
+    if (!d || !d.payer_user_id) throw new ApiError(404, "This payment link is invalid or has expired.");
+    if (d.state === "paid_online" || d.state === "collected") throw new ApiError(400, "This booking is already paid.");
+    if (d.state !== "due") throw new ApiError(400, "Online payment is closed for this booking — please pay at the venue.");
+    const [u] = await db.select({ name: users.name, email: users.email, phone: users.phone }).from(users)
+      .where(eq(users.id, d.payer_user_id)).limit(1);
+    const payer = { name: u?.name ?? "", email: u?.email ?? "", phone: u?.phone ?? "" };
+    const { payment, event, seats } = await createVenueOnlinePayment(id, d.payer_user_id, payer);
+    let built;
+    try {
+      built = buildSabpaisaInit({
+        payment_id:   payment.id,
+        amountRupees: spPaiseToRupees(payment.amount_paise),
+        payerName:    payer.name,
+        payerEmail:   payer.email,
+        payerPhone:   payer.phone,
+        notes: { purpose: "event_registration", ref_id: event.id, event_slug: event.slug },
+      });
+    } catch {
+      await db.update(payments).set({ status: "failed", updated_at: new Date() }).where(eq(payments.id, payment.id)).catch(() => {});
+      throw new ApiError(503, "Online payment isn't available right now. You can still pay at the venue.");
+    }
+    await db.update(payments).set({ client_txn_id: built.clientTxnId, updated_at: new Date() }).where(eq(payments.id, payment.id));
+    res.json({
+      payment_id:   payment.id,
+      view_token:   signPaymentViewToken(payment.id),
+      amount_paise: payment.amount_paise,
+      seats,
+      sabpaisa: {
+        action:       built.redirect.action,
+        clientCode:   built.redirect.clientCode,
+        encData:      built.redirect.encData,
+        amount_paise: payment.amount_paise,
+        currency:     "INR",
+      },
+    });
   } catch (err) { handleApiError(err, res, next); }
 });
 
