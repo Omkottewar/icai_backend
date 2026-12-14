@@ -9,17 +9,19 @@
 //   POST /api/payments/cancelled  (authed) — user backed out before paying
 //   POST /api/payments/:id/abandon (owner or ?t=) — user came back from the
 //     SabPaisa page without paying (browser Back)
+//   GET  /api/payments/venue-dues  (authed) — my unpaid "pay at venue" bookings
+//   POST /api/payments/:id/pay-online (authed) — pay one of them online now
 //
 // The SabPaisa callback lives in routes/payments-sabpaisa.ts.
 
 import { Router } from "express";
 import { and, eq, isNull } from "drizzle-orm";
 import { db } from "../../db/client.js";
-import { payments, events, jobPostings } from "../../schema/index.js";
+import { payments, events, jobPostings, users } from "../../schema/index.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { requireUser, optionalUser, type AuthedRequest } from "../middleware/requireUser.js";
-import { verifyPaymentViewToken } from "../lib/memberGuest.js";
-import { bookPayAtVenue, getPayAtVenue } from "../lib/payAtVenue.js";
+import { signPaymentViewToken, verifyPaymentViewToken } from "../lib/memberGuest.js";
+import { bookPayAtVenue, getPayAtVenue, listVenueDues, createVenueOnlinePayment } from "../lib/payAtVenue.js";
 import { enquireTransaction, amountMatches } from "../lib/sabpaisa/client.js";
 import { bookingWriteLimiter } from "../middleware/rateLimit.js";
 import { confirmPaymentAndFulfil, markPaymentFailed } from "../lib/payments/confirm.js";
@@ -145,11 +147,12 @@ paymentsRouter.get("/:id/status", optionalUser, async (req: AuthedRequest, res, 
     // Offer "pay at venue" after a failed/cancelled online payment when the
     // event allows it and the member hasn't booked another way since.
     let pay_at_venue_allowed = false;
-    if (p.purpose === "event_registration" && p.status === "failed" && p.ref_id) {
+    const settlesVenue = Boolean((p.metadata as Record<string, unknown> | null)?.settles_venue_payment_id);
+    if (p.purpose === "event_registration" && p.status === "failed" && p.ref_id && !settlesVenue) {
       try { pay_at_venue_allowed = await getPayAtVenue(p.ref_id); } catch { /* table not ready */ }
     }
 
-    res.json({ payment: p, event, posting, pay_at_venue_allowed });
+    res.json({ payment: p, event, posting, pay_at_venue_allowed, settles_venue_booking: settlesVenue });
   } catch (err) { handleApiError(err, res, next); }
 });
 
@@ -191,6 +194,58 @@ paymentsRouter.post("/:id/pay-at-venue", bookingWriteLimiter, optionalUser, asyn
     }
     const booked = await bookPayAtVenue(id);
     res.json({ ok: true, ...booked });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── GET /api/payments/venue-dues ─────────────────────────────────────────
+// The member's "pay at venue" bookings that are still due — the dashboard
+// offers to pay them online.
+paymentsRouter.get("/venue-dues", requireUser, async (req: AuthedRequest, res, next) => {
+  try {
+    res.json({ rows: await listVenueDues(req.user!.id) });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── POST /api/payments/:id/pay-online ────────────────────────────────────
+// Pay online now for a "pay at venue" booking (:id = the venue payment).
+// Returns the SabPaisa checkout payload. The seats are already booked; if
+// the member doesn't finish paying, they can still pay at the venue.
+paymentsRouter.post("/:id/pay-online", bookingWriteLimiter, requireUser, async (req: AuthedRequest, res, next) => {
+  try {
+    const id = need(trim(req.params.id), "Payment ID");
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(404, "Booking not found");
+    const [u] = await db.select({ name: users.name, email: users.email, phone: users.phone }).from(users)
+      .where(eq(users.id, req.user!.id)).limit(1);
+    const payer = { name: u?.name ?? "", email: u?.email ?? "", phone: u?.phone ?? "" };
+    const { payment, event, seats } = await createVenueOnlinePayment(id, req.user!.id, payer);
+    let built;
+    try {
+      built = buildSabpaisaInit({
+        payment_id:   payment.id,
+        amountRupees: spPaiseToRupees(payment.amount_paise),
+        payerName:    payer.name,
+        payerEmail:   payer.email,
+        payerPhone:   payer.phone,
+        notes: { purpose: "event_registration", ref_id: event.id, event_slug: event.slug },
+      });
+    } catch (e) {
+      await db.update(payments).set({ status: "failed", updated_at: new Date() }).where(eq(payments.id, payment.id)).catch(() => {});
+      throw new ApiError(503, "Online payment isn't available right now. You can still pay at the venue.");
+    }
+    await db.update(payments).set({ client_txn_id: built.clientTxnId, updated_at: new Date() }).where(eq(payments.id, payment.id));
+    res.json({
+      payment_id:   payment.id,
+      view_token:   signPaymentViewToken(payment.id),
+      amount_paise: payment.amount_paise,
+      seats,
+      sabpaisa: {
+        action:       built.redirect.action,
+        clientCode:   built.redirect.clientCode,
+        encData:      built.redirect.encData,
+        amount_paise: payment.amount_paise,
+        currency:     "INR",
+      },
+    });
   } catch (err) { handleApiError(err, res, next); }
 });
 

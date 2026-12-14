@@ -134,17 +134,24 @@ async function resolveNewAttendees(list: NewAttendee[], how: string): Promise<st
 // listing so that listing stays cacheable and anonymous.
 registrationsRouter.get("/my-registrations", requireUser, async (req: AuthedRequest, res, next) => {
   try {
+    // venue_due: seat booked with "pay at venue" and not paid yet.
+    // payer_is_me: this user made the booking (and can pay it online);
+    // due_paise is the booking's total.
     const rows = await db
       .select({
         event_id: eventRegistrations.event_id,
         status: eventRegistrations.status,
+        venue_due: sql<boolean>`(${payments.provider} = 'pay_at_venue' AND ${payments.status} = 'pending')`,
+        payer_is_me: sql<boolean>`(${payments.payer_user_id} = ${req.user!.id})`,
+        due_paise: sql<number | null>`CASE WHEN ${payments.provider} = 'pay_at_venue' AND ${payments.status} = 'pending' THEN ${payments.amount_paise} END`,
       })
       .from(eventRegistrations)
+      .leftJoin(payments, eq(payments.id, eventRegistrations.payment_id))
       .where(and(
         eq(eventRegistrations.user_id, req.user!.id),
         isNull(eventRegistrations.deleted_at),
       ));
-    res.json({ rows });
+    res.json({ rows: rows.map((r) => ({ ...r, venue_due: Boolean(r.venue_due), payer_is_me: Boolean(r.payer_is_me) })) });
   } catch (err) { handleApiError(err, res, next); }
 });
 

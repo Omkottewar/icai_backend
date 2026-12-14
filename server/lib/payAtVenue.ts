@@ -27,6 +27,11 @@ export async function setPayAtVenue(eventId: string, on: boolean): Promise<void>
 export async function bookPayAtVenue(failedPaymentId: string): Promise<{ payment_id: string; seats: number }> {
   const [failed] = await db.select().from(payments).where(eq(payments.id, failedPaymentId)).limit(1);
   if (!failed || failed.purpose !== "event_registration" || !failed.ref_id) throw new ApiError(404, "Payment not found");
+  // A failed "pay online instead" attempt — the seats are already booked
+  // (at the venue), so there's nothing new to book.
+  if ((failed.metadata as Record<string, unknown> | null)?.settles_venue_payment_id) {
+    throw new ApiError(400, "Your seat is still booked — you can pay at the venue, or try paying online again from your dashboard.");
+  }
   if (failed.status !== "failed") {
     throw new ApiError(400, failed.status === "success"
       ? "This payment went through — you're already registered."
@@ -59,6 +64,7 @@ export async function bookPayAtVenue(failedPaymentId: string): Promise<{ payment
     if (existing.some((r) => r.user_id === bookerId)) throw new ApiError(409, "You are already registered for this event");
     const already = new Set(existing.map((r) => r.user_id));
     const toCreate = holders.filter((h) => !already.has(h.user_id));
+    if (toCreate.length === 0) throw new ApiError(409, "These seats are already booked.");
 
     const seatsLeft = fresh.capacity !== null ? fresh.capacity - fresh.registered_count : Infinity;
     if (seatsLeft < toCreate.length) {
@@ -195,4 +201,153 @@ export async function collectVenuePayment(paymentId: string, mode: string, refer
   }).where(and(eq(payments.id, paymentId), eq(payments.status, "pending"))).returning();
   if (!row) throw new ApiError(409, "This payment was just updated. Refresh and try again.");
   return row;
+}
+
+// ─── Pay online instead of at the venue ──────────────────────────────────
+// A member who chose "pay at venue" can still pay online any time before
+// the event. The online payment carries settles_venue_payment_id; when it
+// succeeds, confirm.ts moves the seats onto it and closes the venue due
+// (see settleVenueDueInTx). Seats stay booked whether or not they pay.
+
+type ActiveSeat = { id: string; user_id: string };
+
+async function activeVenueSeats(venuePaymentId: string): Promise<ActiveSeat[]> {
+  return db.select({ id: eventRegistrations.id, user_id: eventRegistrations.user_id })
+    .from(eventRegistrations)
+    .where(and(
+      eq(eventRegistrations.payment_id, venuePaymentId),
+      isNull(eventRegistrations.deleted_at),
+      inArray(eventRegistrations.status, ["registered", "waitlisted", "attended"]),
+    ));
+}
+
+// Amount still due for the seats that are active (a seat cancelled since
+// booking isn't charged).
+function amountForSeats(venue: typeof payments.$inferSelect, seats: ActiveSeat[]): number {
+  const meta = (venue.metadata ?? {}) as Record<string, any>;
+  const booked = Number(meta.seat_count) || seats.length;
+  if (seats.length >= booked) return venue.amount_paise;
+  const perSeat = Number(meta.per_seat_paise) || Math.round(venue.amount_paise / Math.max(1, booked));
+  const prices = (meta.seat_prices ?? {}) as Record<string, number>;
+  return seats.reduce((sum, s) => sum + (Number(prices[s.user_id]) || perSeat), 0);
+}
+
+/** The member's pay-at-venue bookings for upcoming events that are still due. */
+export async function listVenueDues(userId: string) {
+  const rows = await db.select({
+    payment_id:   payments.id,
+    payment:      payments,
+    event_title:  events.title,
+    event_slug:   events.slug,
+    starts_at:    events.starts_at,
+    venue:        events.venue,
+  })
+    .from(payments)
+    .innerJoin(events, eq(events.id, payments.ref_id))
+    .where(and(
+      eq(payments.payer_user_id, userId),
+      eq(payments.provider, "pay_at_venue"),
+      eq(payments.status, "pending"),
+      isNull(payments.deleted_at),
+      isNull(events.deleted_at),
+      eq(events.status, "published"),
+      sql`${events.starts_at} > now()`,
+    ))
+    .orderBy(events.starts_at);
+  const out = [];
+  for (const r of rows) {
+    const seats = await activeVenueSeats(r.payment_id);
+    if (seats.length === 0) continue;
+    out.push({
+      payment_id:   r.payment_id,
+      amount_paise: amountForSeats(r.payment, seats),
+      seats:        seats.length,
+      event: { title: r.event_title, slug: r.event_slug, starts_at: r.starts_at, venue: r.venue },
+    });
+  }
+  return out;
+}
+
+/** Create the online (SabPaisa) payment row that will settle a venue due. */
+export async function createVenueOnlinePayment(venuePaymentId: string, userId: string, payer: { name: string; email: string; phone: string }) {
+  const [venue] = await db.select().from(payments).where(eq(payments.id, venuePaymentId)).limit(1);
+  if (!venue || venue.payer_user_id !== userId || venue.provider !== "pay_at_venue") throw new ApiError(404, "Booking not found");
+  if (venue.status === "success") throw new ApiError(400, "This booking is already paid.");
+  if (venue.status !== "pending") throw new ApiError(400, "Nothing is due on this booking.");
+  const [event] = await db.select().from(events).where(and(eq(events.id, venue.ref_id!), isNull(events.deleted_at))).limit(1);
+  if (!event || event.status !== "published") throw new ApiError(404, "Event not found");
+  if (event.starts_at <= new Date()) throw new ApiError(400, "The event has started — please pay at the venue.");
+  const seats = await activeVenueSeats(venue.id);
+  if (seats.length === 0) throw new ApiError(400, "No active seats on this booking.");
+
+  const amount = amountForSeats(venue, seats);
+  const meta = (venue.metadata ?? {}) as Record<string, any>;
+  const scale = venue.amount_paise > 0 ? amount / venue.amount_paise : 1;
+  const bookerSeat = seats.some((s) => s.user_id === userId);
+  const { replaces_payment_id: _r, pay_at_venue: _p, collected_mode: _m, collected_reference: _c, ...keep } = meta;
+
+  const [row] = await db.insert(payments).values({
+    payer_user_id: userId,
+    amount_paise:  amount,
+    currency:      "INR",
+    status:        "pending",
+    provider:      "sabpaisa",
+    purpose:       "event_registration",
+    ref_type:      venue.ref_type,
+    ref_id:        event.id,
+    metadata: {
+      ...keep,
+      event_slug:  event.slug,
+      event_title: event.title,
+      seat_count:  seats.length,
+      attendee_user_ids: seats.filter((s) => s.user_id !== userId).map((s) => s.user_id),
+      booker_attends: bookerSeat,
+      base_paise: meta.base_paise != null ? Math.round(Number(meta.base_paise) * scale) : undefined,
+      gst_paise:  meta.gst_paise  != null ? Math.round(Number(meta.gst_paise)  * scale) : undefined,
+      payer_name:  payer.name,
+      payer_email: payer.email,
+      payer_phone: payer.phone,
+      settles_venue_payment_id: venue.id,
+    },
+  }).returning();
+  return { payment: row, event, seats: seats.length };
+}
+
+/**
+ * Inside confirmPaymentAndFulfil's transaction: an online payment that
+ * settles a pay-at-venue booking. Moves the active seats onto the online
+ * payment and closes the venue due. If the venue amount was already
+ * collected (or the booking cancelled) meanwhile, the online payment is
+ * kept but flagged for refund.
+ */
+export async function settleVenueDueInTx(
+  tx: any,
+  online: typeof payments.$inferSelect,
+): Promise<{ needsRefund: string | null }> {
+  const venueId = String((online.metadata as Record<string, unknown>).settles_venue_payment_id);
+  const [venue] = await tx.select().from(payments).where(eq(payments.id, venueId)).for("update").limit(1);
+  let needsRefund: string | null = null;
+  if (venue && venue.provider === "pay_at_venue" && venue.status === "pending") {
+    const moved = await tx.update(eventRegistrations).set({ payment_id: online.id })
+      .where(and(
+        eq(eventRegistrations.payment_id, venue.id),
+        isNull(eventRegistrations.deleted_at),
+        inArray(eventRegistrations.status, ["registered", "waitlisted", "attended"]),
+      )).returning({ id: eventRegistrations.id });
+    await tx.update(payments).set({
+      status: "failed",
+      rejected_reason: "Paid online instead",
+      metadata: { ...((venue.metadata ?? {}) as object), paid_online_payment_id: online.id },
+      updated_at: new Date(),
+    }).where(eq(payments.id, venue.id));
+    if (moved.length === 0) needsRefund = "venue_booking_cancelled_before_payment";
+  } else {
+    needsRefund = venue?.status === "success" ? "venue_already_collected" : "venue_booking_no_longer_due";
+  }
+  await tx.update(payments).set({
+    status: "success",
+    metadata: needsRefund ? { ...((online.metadata ?? {}) as object), needs_refund: needsRefund } : online.metadata,
+    updated_at: new Date(),
+  }).where(eq(payments.id, online.id));
+  return { needsRefund };
 }

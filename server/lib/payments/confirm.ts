@@ -19,7 +19,7 @@ import { emailDepositPaid } from "../readingRoom.js";
 import { sendEmail } from "../email.js";
 import { notifyAsync } from "../notify.js";
 import { dispatchJobAlerts } from "../jobAlerts.js";
-import { settleVenueBookingPaidOnline } from "../payAtVenue.js";
+import { settleVenueBookingPaidOnline, settleVenueDueInTx } from "../payAtVenue.js";
 
 function paiseToRupees(p: number): string {
   return (p / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -235,6 +235,16 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
 
     const [event] = await tx.select().from(events).where(eq(events.id, payment.ref_id!)).limit(1);
     if (!event) throw new Error(`Payment ${paymentId}: linked event not found`);
+
+    // Paying online for seats already booked as "pay at venue": no new
+    // registrations — the existing seats move onto this payment.
+    if ((payment.metadata as Record<string, unknown> | null)?.settles_venue_payment_id) {
+      await settleVenueDueInTx(tx, payment);
+      return {
+        alreadyConfirmed: false, event, createdRows: [] as Array<{ id: string; user_id: string; status: string }>,
+        waitlistedCount: 0, activatedPostingId: null as string | null, payerSummary: null,
+      };
+    }
 
     const metadata = (payment.metadata ?? {}) as { attendee_user_ids?: string[]; seat_count?: number; booker_attends?: boolean };
     const attendeeIds = Array.isArray(metadata.attendee_user_ids) ? metadata.attendee_user_ids : [];
