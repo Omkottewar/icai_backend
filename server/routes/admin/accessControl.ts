@@ -38,9 +38,9 @@ accessControlAdminRouter.get("/", canEditGrid, async (_req: AuthedRequest, res, 
     res.json({
       roles: ACCESS_ROLES,
       levels: LEVELS,
-      sections: SECTIONS.map(({ key, label, group, nav, locked, sharedReads }) => ({ key, label, group, nav, locked: !!locked, shared_reads: !!sharedReads })),
+      sections: SECTIONS.map(({ key, label, group, nav, locked, sharedReads, toggle, hint }) => ({ key, label, group, nav, locked: !!locked, shared_reads: !!sharedReads, toggle: !!toggle, hint: hint ?? null })),
       matrix,
-      defaults: Object.fromEntries(SECTIONS.map((s) => [s.key, Object.fromEntries(ACCESS_ROLES.map((r) => [r.key, s.locked ? "hidden" : (s.defaults[r.key] ?? "hidden")]))])),
+      defaults: Object.fromEntries(SECTIONS.map((s) => [s.key, Object.fromEntries(ACCESS_ROLES.map((r) => [r.key, s.locked ? "hidden" : (r.fixed ?? s.defaults[r.key] ?? "hidden")]))])),
       history,
     });
   } catch (err) { next(err); }

@@ -1,4 +1,5 @@
-import { isBranchWide } from "../../auth/permissions.js";
+import { isBranchWide, loadUserPermissions } from "../../auth/permissions.js";
+import { accessForUser } from "../../lib/accessControl.js";
 import { Router } from "express";
 import { and, asc, desc, eq, ilike, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getEventOptions, setEventOptions, type EventOptions } from "../../lib/eventOptions.js";
@@ -28,13 +29,44 @@ import { storage } from "../../lib/storage.js";
 import { expandRecurrence, specToRrule, type RecurrenceFreq } from "../../lib/recurrence.js";
 
 // ─── Role gates for this router ─────────────────────────────────────────
-// Every mutating endpoint (create / edit / delete / publish / cancel) is
-// locked to admin + branch_chairman. Other admin-shell roles
-// (committee_chairman, branch_treasurer, branch_secretary, branch_manager,
-// accountant, etc.) can still SEE the events list — they need that to find
-// and fill their checklist tasks — but cannot change event metadata.
+// Publish / cancel / delete are locked to admin + branch_chairman.
+// Create and edit follow the Access control grid (see canCreateEvents /
+// canEditEvents below). Everyone in the admin console can SEE the list —
+// they need it to find and fill their checklist tasks.
 // `requireRole` always allows `admin` as a universal override.
 const canManageEvents = requireRole(["branch_chairman"]);
+
+// Creating and editing events follows the Access control grid: "Create new
+// events" (Yes/No) lets a role add drafts and repeat an event; "Edit" on
+// Events lets it change event details. Publishing,
+// cancelling and deleting stay with the Branch Chairman (canManageEvents),
+// so a delegate's event goes live only after the Chairman publishes it.
+// Committee chairmen (without a branch-wide office) are limited to their
+// own committees' events.
+function eventsGridGate(section: "events" | "events_create", message: string) {
+  return async (req: AuthedRequest, res: any, next: any) => {
+    try {
+      const perms = await loadUserPermissions(req.user!.id);
+      if (perms.isAdmin || perms.codes.has("branch_chairman")) return next();
+      const access = await accessForUser(req.user!.id);
+      if (access[section] === "edit") return next();
+      return res.status(403).json({ error: "forbidden", message });
+    } catch (err) { next(err); }
+  };
+}
+const canCreateEvents = eventsGridGate("events_create",
+  "You can't create new events. Ask the Branch Chairman to turn on \"Create new events\" for your role in Access control.");
+const canEditEvents = eventsGridGate("events",
+  "You can't edit events. Ask the Branch Chairman to give your role Edit on Events in Access control.");
+
+async function assertEventCommitteeScope(userId: string, committeeIds: Array<string | null | undefined>) {
+  const perms = await loadUserPermissions(userId);
+  if (isBranchWide(perms)) return;
+  const bad = committeeIds.filter(Boolean).some((id) => !perms.committeeChairmanOf.includes(String(id)));
+  if (bad || perms.committeeChairmanOf.length === 0) {
+    throw new ApiError(403, "You can only create or edit events for the committee you chair.");
+  }
+}
 
 export const eventsAdminRouter = Router();
 
@@ -299,13 +331,14 @@ eventsAdminRouter.get("/:id", async (req, res, next) => {
 });
 
 // ─── POST /api/admin/events ──────────────────────────────────────────────
-// Create gate: admin + branch_chairman only.
-eventsAdminRouter.post("/", canManageEvents, async (req: AuthedRequest, res, next) => {
+// Create gate: "Create new events" in Access control (committee chairmen: own committee).
+eventsAdminRouter.post("/", canCreateEvents, async (req: AuthedRequest, res, next) => {
   try {
     const title = need(trim(req.body.title), "Title");
     const extraSpeakers = parseExtraSpeakers(req.body.extra_speakers) ?? [];
     const mainSpeakerEmail = cleanSpeakerEmail(req.body.speaker_email);
     const committee_id = need(trim(req.body.committee_id), "Committee");
+    await assertEventCommitteeScope(req.user!.id, [committee_id]);
     const starts_at = parseDate(req.body.starts_at, "Start time");
     const ends_at = parseDate(req.body.ends_at, "End time");
     if (ends_at <= starts_at) throw new ApiError(400, "End time must be after start time");
@@ -383,11 +416,12 @@ eventsAdminRouter.post("/", canManageEvents, async (req: AuthedRequest, res, nex
 
 // ─── PATCH /api/admin/events/:id ─────────────────────────────────────────
 // Edit gate: admin + branch_chairman only.
-eventsAdminRouter.patch("/:id", canManageEvents, async (req, res, next) => {
+eventsAdminRouter.patch("/:id", canEditEvents, async (req: AuthedRequest, res, next) => {
   try {
     const id = String(req.params.id);
     const [existing] = await db.select().from(events).where(and(eq(events.id, id), isNull(events.deleted_at))).limit(1);
     if (!existing) throw new ApiError(404, "Event not found");
+    await assertEventCommitteeScope(req.user!.id, [existing.committee_id, req.body.committee_id !== undefined ? trim(req.body.committee_id) : null]);
 
     const patch: Record<string, any> = { updated_at: new Date() };
 
@@ -636,7 +670,7 @@ eventsAdminRouter.get("/:id/comparables", async (req, res, next) => {
 //
 // Body: { freq: 'DAILY'|'WEEKLY'|'MONTHLY', interval?: int, count?: int, until?: iso }
 // Provide one of count/until. Hard cap: 52 children per call.
-eventsAdminRouter.post("/:id/repeat", canManageEvents, async (req: AuthedRequest, res, next) => {
+eventsAdminRouter.post("/:id/repeat", canCreateEvents, async (req: AuthedRequest, res, next) => {
   try {
     const id = trim(req.params.id);
     const freq = trim(req.body?.freq);
@@ -654,6 +688,7 @@ eventsAdminRouter.post("/:id/repeat", canManageEvents, async (req: AuthedRequest
       .where(and(eq(events.id, id), isNull(events.deleted_at)))
       .limit(1);
     if (!seed) throw new ApiError(404, "Event not found");
+    await assertEventCommitteeScope(req.user!.id, [seed.committee_id]);
     if (seed.recurrence_parent_id) {
       throw new ApiError(400, "This event is already a child of another series — expand from the parent");
     }
@@ -757,13 +792,14 @@ eventsAdminRouter.get("/:id/series", async (req, res, next) => {
 // only via ?from=future). Body shape is the same as PATCH /:id — only
 // fields you include get updated. Useful for "rename the whole series"
 // or "change the venue from next week onwards".
-eventsAdminRouter.patch("/:id/series", canManageEvents, async (req, res, next) => {
+eventsAdminRouter.patch("/:id/series", canEditEvents, async (req: AuthedRequest, res, next) => {
   try {
     const id = trim(req.params.id);
     const scope = trim(req.query.from) === "future" ? "future" : "all";
 
     const [event] = await db.select().from(events).where(eq(events.id, id)).limit(1);
     if (!event) throw new ApiError(404, "Event not found");
+    await assertEventCommitteeScope(req.user!.id, [event.committee_id, "committee_id" in req.body ? trim(req.body.committee_id) : null]);
     const seedId = event.recurrence_parent_id ?? event.id;
 
     const patch: Record<string, unknown> = {};

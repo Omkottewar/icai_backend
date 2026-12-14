@@ -31,8 +31,10 @@ const RANK: Record<Level, number> = { hidden: 0, view: 1, edit: 2 };
 
 // Columns of the grid. `wicasa_chairman` is derived (committee chairman of
 // the WICASA committee), the rest are role codes.
-export const ACCESS_ROLES: Array<{ key: string; label: string }> = [
-  { key: "branch_chairman",      label: "Branch Chairman" },
+export const ACCESS_ROLES: Array<{ key: string; label: string; fixed?: Level }> = [
+  // The Branch Chairman always has full access to every configurable
+  // section — the column is shown but can't be changed.
+  { key: "branch_chairman",      label: "Branch Chairman", fixed: "edit" },
   { key: "branch_vice_chairman", label: "Vice Chairman" },
   { key: "branch_secretary",     label: "Secretary" },
   { key: "branch_treasurer",     label: "Treasurer" },
@@ -45,6 +47,7 @@ export const ACCESS_ROLES: Array<{ key: string; label: string }> = [
   { key: "office_assistant",     label: "Office Assistant" },
 ];
 const ROLE_KEYS = new Set(ACCESS_ROLES.map((r) => r.key));
+const FIXED_ROLE = new Map(ACCESS_ROLES.filter((r) => r.fixed).map((r) => [r.key, r.fixed as Level]));
 
 // Roles that may enter the admin console at all (used by requireAdmin,
 // the frontend gate and the landing redirect).
@@ -74,6 +77,10 @@ export interface Section {
   sharedReads?: boolean;
   /** Not configurable — admin only (shown greyed in the grid). */
   locked?: boolean;
+  /** Yes/No permission (stored as edit / hidden) rather than Hidden/View/Edit. */
+  toggle?: boolean;
+  /** One-line help shown under the label in the grid. */
+  hint?: string;
   defaults: Defaults;
 }
 
@@ -85,8 +92,15 @@ export const SECTIONS: Section[] = [
     defaults: d(["wicasa_chairman"], "view") },
 
   // Programmes
+  // Events: "Edit" = change details of existing events (committee chairmen:
+  // their own committee only). Creating new events is its own Yes/No row.
+  // Publishing / cancelling / deleting stay with the Branch Chairman.
   { key: "events", label: "Events", group: "Programmes", nav: "/admin/events", api: ["/events"], sharedReads: true,
-    defaults: d([...LEADERS, "committee_chairman", "wicasa_chairman"], "edit") },
+    hint: "Edit = change event details. Publishing stays with the Chairman.",
+    defaults: d(["branch_vice_chairman", "branch_secretary", "committee_chairman", "wicasa_chairman"], "view", { branch_chairman: "edit" }) },
+  { key: "events_create", label: "Create new events", group: "Programmes", nav: "/admin/events", api: [], toggle: true,
+    hint: "Can add new events as drafts. The Chairman publishes them.",
+    defaults: { branch_chairman: "edit" } },
   { key: "registrations", label: "Registrations", group: "Programmes", nav: "/admin/registrations", api: ["/registrations"],
     defaults: d([...LEADERS, "committee_chairman", "wicasa_chairman", "branch_treasurer"], "edit") },
   { key: "cancellations", label: "Cancellation requests", group: "Programmes", nav: "/admin/cancellation-requests",
@@ -248,7 +262,9 @@ export async function loadMatrix(): Promise<Record<string, Record<string, Level>
   for (const s of SECTIONS) {
     out[s.key] = {};
     for (const r of ACCESS_ROLES) {
-      out[s.key][r.key] = s.locked ? "hidden" : (ov.get(`${r.key}|${s.key}`) ?? s.defaults[r.key] ?? "hidden");
+      let level: Level = s.locked ? "hidden" : (FIXED_ROLE.get(r.key) ?? ov.get(`${r.key}|${s.key}`) ?? s.defaults[r.key] ?? "hidden");
+      if (s.toggle && level === "view") level = "hidden";
+      out[s.key][r.key] = level;
     }
   }
   return out;
@@ -262,7 +278,8 @@ export async function saveChanges(
   const applied: Array<{ role: string; section: string; from: Level; to: Level }> = [];
   for (const c of changes) {
     const s = SECTION_BY_KEY.get(c.section);
-    if (!s || s.locked || !ROLE_KEYS.has(c.role) || !LEVELS.includes(c.level)) continue;
+    if (!s || s.locked || !ROLE_KEYS.has(c.role) || FIXED_ROLE.has(c.role) || !LEVELS.includes(c.level)) continue;
+    if (s.toggle && c.level === "view") continue;
     const from = before[c.section][c.role];
     if (from === c.level) continue;
     await db.execute(sql`
@@ -329,6 +346,12 @@ export async function sectionAccessGate(req: AuthedRequest, res: Response, next:
     const access = await accessForUser(req.user!.id);
     const level = access[section.key] ?? "hidden";
     if (RANK[level] >= (isRead ? 1 : 2)) return next();
+    // "Create new events" = Yes is enough to add an event (or repeat one)
+    // even when Events itself is View only.
+    if (section.key === "events" && req.method === "POST" && access.events_create === "edit"
+        && (req.path === "/events" || req.path === "/events/" || /^\/events\/[^/]+\/repeat\/?$/.test(req.path))) {
+      return next();
+    }
     return res.status(403).json({
       error: "forbidden",
       message: level === "view"
