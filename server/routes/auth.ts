@@ -29,7 +29,8 @@ import { loginLimiter, signupLimiter, forgotPasswordLimiter, resendVerificationL
 import { validatePassword } from "../auth/password.js";
 import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { db } from "../../db/client.js";
-import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles } from "../../schema/index.js";
+import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles, oauthLinks } from "../../schema/index.js";
+import { sendEmail } from "../lib/email.js";
 
 export const authRouter = Router();
 
@@ -196,6 +197,17 @@ authRouter.post("/login", loginLimiter, sameOrigin, async (req, res, next) => {
 // imported ICAI directory. Public — no PII returned beyond name + city +
 // firm so the user can confirm "yes that's me" without revealing other
 // directory rows. Returns { ok:true, exists, gating_enabled, profile? }.
+// A member who booked an event with only their membership number has an
+// account with that email but no login yet. When the same email signs up,
+// that account is theirs — its MRN must not count as "taken".
+async function accountIdForEmail(email: string): Promise<string | null> {
+  const e = String(email ?? "").trim();
+  if (!e) return null;
+  const [u] = await db.select({ id: users.id }).from(users)
+    .where(sql`lower(${users.email}) = lower(${e}) AND ${users.deleted_at} IS NULL`).limit(1);
+  return u?.id ?? null;
+}
+
 authRouter.get("/check-mrn", async (req, res, next) => {
   try {
     const mrn = String(req.query.mrn ?? "").trim();
@@ -219,7 +231,8 @@ authRouter.get("/check-mrn", async (req, res, next) => {
       .where(sql`ltrim(${icaiMemberMaster.mrn}, '0') = ${cleanMrn(mrn)}`)
       .limit(1);
 
-    const own = await mrnOwnership(mrn, String(req.query.email ?? ""));
+    const email = String(req.query.email ?? "");
+    const own = await mrnOwnership(mrn, email, await accountIdForEmail(email));
     return res.json({
       ok: true,
       taken: own.taken,
@@ -300,9 +313,7 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
       // event with just their MRN already has an account with this email
       // (no login yet) — that's their own account, so it isn't "taken";
       // the login links to it once the email is verified.
-      const [sameEmail] = await db.select({ id: users.id }).from(users)
-        .where(sql`lower(${users.email}) = lower(${String(email).trim()}) AND ${users.deleted_at} IS NULL`).limit(1);
-      const own = await mrnOwnership(signupMrn, email, sameEmail?.id ?? null);
+      const own = await mrnOwnership(signupMrn, email, await accountIdForEmail(String(email)));
       if (own.taken) {
         return res.status(409).json({ error: "mrn_taken", message: MRN_TAKEN_MESSAGE });
       }
@@ -468,12 +479,49 @@ authRouter.post("/resend-verification", resendVerificationLimiter, sameOrigin, a
   }
 });
 
+async function sendCreateLoginEmail(rawEmail: string): Promise<void> {
+  const e = rawEmail.trim();
+  const [u] = await db.select({ id: users.id, name: users.name, email: users.email, primary_role: users.primary_role, status: users.status })
+    .from(users)
+    .where(sql`lower(${users.email}) = lower(${e}) AND ${users.deleted_at} IS NULL`).limit(1);
+  if (!u || u.status === "suspended") return;
+  const [link] = await db.select({ id: oauthLinks.id }).from(oauthLinks)
+    .where(and(eq(oauthLinks.user_id, u.id), eq(oauthLinks.provider, "auth0"))).limit(1);
+  if (link) return; // has a login — the normal reset email applies
+  const [mp] = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles)
+    .where(and(eq(memberProfiles.user_id, u.id), isNull(memberProfiles.deleted_at))).limit(1);
+  const qs = new URLSearchParams({ email: u.email });
+  if (mp?.mrn) qs.set("mrn", mp.mrn);
+  const signupUrl = `${appUrl().replace(/\/$/, "")}/signup?${qs.toString()}`;
+  const name = (u.name || "Member").replace(/[<>&]/g, "");
+  await sendEmail({
+    to: u.email,
+    subject: "Create your login — ICAI Nagpur Branch",
+    body:
+      `Dear ${name},\n\n` +
+      `You asked to reset your password, but you haven't created a login yet — your account was set up when you booked an event with your membership number.\n\n` +
+      `Create your login (use this same email) here:\n${signupUrl}\n\n` +
+      `Or sign in with "Continue with Google" using ${u.email}.\n\n` +
+      `Your bookings stay linked to your account.\n\nICAI Nagpur Branch`,
+    html:
+      `<p>Dear ${name},</p>` +
+      `<p>You asked to reset your password, but you haven't created a login yet — your account was set up when you booked an event with your membership number.</p>` +
+      `<p><a href="${signupUrl}" style="display:inline-block;padding:10px 18px;background:#1e3a8a;color:#fff;border-radius:6px;text-decoration:none;font-weight:600">Create your login</a></p>` +
+      `<p>Or sign in with <strong>Continue with Google</strong> using ${u.email}.</p>` +
+      `<p>Your bookings stay linked to your account.</p><p>ICAI Nagpur Branch</p>`,
+  });
+}
+
 authRouter.post("/forgot-password", forgotPasswordLimiter, sameOrigin, async (req, res, next) => {
   try {
     const { email } = req.body ?? {};
     if (typeof email !== "string" || !email) {
       return res.status(400).json({ error: "missing_email", message: "Please enter your email." });
     }
+    // An account with no login yet (booked an event with only a membership
+    // number, or added by the branch): there's no password to reset, so
+    // email a link to create the login instead.
+    await sendCreateLoginEmail(email).catch(() => { /* never reveal anything */ });
     await requestPasswordReset(email).catch(() => {
       /* swallow â€” never reveal whether the email exists */
     });
