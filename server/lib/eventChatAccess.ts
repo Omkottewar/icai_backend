@@ -1,11 +1,11 @@
 // Who may open an event's chat (REST + WebSocket):
-//   • registered attendees (an active event_registrations row),
+//   • registered attendees (a confirmed seat — not waitlisted or cancelled),
 //   • the event's speakers (event_speakers — added from the speaker emails
 //     in the event form), even if they never registered,
 //   • admins and MCM members — every event's chat,
 //   • the branch chairman and the chairman of the event's committee —
 //     so organisers can watch and moderate without booking a seat.
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import { eventRegistrations, eventSpeakers, events, users } from "../../schema/index.js";
 import { loadUserPermissions } from "../auth/permissions.js";
@@ -16,6 +16,7 @@ export async function canAccessEventChat(userId: string, eventId: string): Promi
       eq(eventRegistrations.user_id, userId),
       eq(eventRegistrations.event_id, eventId),
       isNull(eventRegistrations.deleted_at),
+      inArray(eventRegistrations.status, ["registered", "attended"]),
     )).limit(1);
   if (reg) return true;
 
