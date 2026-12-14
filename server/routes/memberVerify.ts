@@ -29,6 +29,7 @@ import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sendEmail } from "../lib/email.js";
 import { signGuestToken, verifyGuestToken } from "../lib/memberGuest.js";
 import { applyNameParts, readNameParts } from "../lib/nameParts.js";
+import { getMemberFirm, readMemberFirm, saveMemberFirm, stashMemberFirm } from "../lib/memberFirm.js";
 
 export const memberVerifyRouter = Router();
 
@@ -247,11 +248,12 @@ memberVerifyRouter.post("/start-new", lookupLimiter, async (req: AuthedRequest, 
     const phone = need(trim(req.body?.phone), "Phone");
     if (!validEmail(email)) throw new ApiError(400, "Please enter a valid email address.");
     if (!/^\+?\d[\d\s-]{7,}$/.test(phone)) throw new ApiError(400, "Please enter a valid phone number.");
+    const firm = readMemberFirm(req.body ?? {}); // optional firm name + GSTIN
     if (await findMrn(mrn)) throw new ApiError(409, "We already have this membership number. Please go back and enter it again to get a code.");
     // Also refuse a number another account gave at sign-up (one MRN, one account).
     if ((await mrnOwnership(mrn, email)).taken) throw new ApiError(409, MRN_TAKEN_MESSAGE);
 
-    const otp_id = await issueCode({ purpose: "new", mrn, email, name, pending: { name, email, phone, name_parts: readNameParts(req.body?.name_parts) } });
+    const otp_id = await issueCode({ purpose: "new", mrn, email, name, pending: { name, email, phone, name_parts: readNameParts(req.body?.name_parts), firm } });
     res.json({ otp_id, masked: { email: maskEmail(email) } });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -274,9 +276,16 @@ memberVerifyRouter.post("/verify", lookupLimiter, async (req: AuthedRequest, res
       [user] = await db.select().from(users).where(and(eq(users.id, otp.user_id), isNull(users.deleted_at))).limit(1);
       if (!user) throw new ApiError(404, "Member record not found. Please start again.");
     } else {
-      const p = otp.pending as { name?: string; email?: string; phone?: string; name_parts?: unknown };
+      const p = otp.pending as { name?: string; email?: string; phone?: string; name_parts?: unknown; firm?: { firm_name?: string | null; firm_gstin?: string | null } };
       user = await ensureMemberUser(otp.mrn, { name: p.name || "Member", email: p.email || otp.email, phone: p.phone }, otp.purpose === "directory");
       if (p.name && user.name === p.name) await applyNameParts("users", user.id, readNameParts(p.name_parts));
+      // Firm details typed on the form — only fill them in, never overwrite saved ones.
+      if (p.firm && (p.firm.firm_name || p.firm.firm_gstin)) {
+        const cur = await getMemberFirm(user.id);
+        if (!cur.firm_name && !cur.firm_gstin && !(await saveMemberFirm(user.id, p.firm))) {
+          await stashMemberFirm(user.email, p.firm);
+        }
+      }
       // MRN typed by hand and not in the ICAI member list → tell the admins.
       if (otp.purpose === "new") alertUnlistedMember(user, otp.mrn, "Event registration (membership number check)");
     }
