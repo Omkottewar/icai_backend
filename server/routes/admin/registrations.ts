@@ -3,7 +3,7 @@ import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm
 import { db } from "../../../db/client.js";
 import { eventRegistrations, events, users, committees, payments } from "../../../schema/index.js";
 import type { AuthedRequest } from "../../middleware/requireUser.js";
-import { collectVenuePayment } from "../../lib/payAtVenue.js";
+import { cleanCollectReference, collectVenuePayment } from "../../lib/payAtVenue.js";
 import { logAudit } from "../../lib/audit.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
@@ -55,6 +55,9 @@ const seatAmountSql = sql<number>`CASE WHEN ${payments.id} IS NULL THEN 0 ELSE C
 ) END`;
 const bookedByNameSql = sql<string | null>`(SELECT u2.name FROM users u2 WHERE u2.id = ${eventRegistrations.booked_by_user_id})`;
 const collectedModeSql = sql<string | null>`(${payments.metadata} ->> 'collected_mode')`;
+const collectedRefSql = sql<string | null>`(${payments.metadata} ->> 'collected_reference')`;
+const COLLECT_MODE_LABEL: Record<string, string> = { cash: "Cash", upi: "UPI", bank: "Bank transfer", card: "Card", cheque: "Cheque" };
+const modeLabel = (m: unknown) => (m ? COLLECT_MODE_LABEL[String(m)] ?? String(m).toUpperCase() : "");
 
 // Shared filter builder — used by the list and CSV export endpoints so
 // filters stay in sync. `event_ids` (comma-separated) is the multi-event
@@ -166,6 +169,7 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
         booking_seats: bookingSeatsSql,
         booked_by_name: bookedByNameSql,
         collected_mode: collectedModeSql,
+        collected_ref: collectedRefSql,
       })
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
@@ -264,6 +268,7 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         seat_amount_paise:    seatAmountSql,
         booked_by_name:       bookedByNameSql,
         collected_mode:       collectedModeSql,
+        collected_ref:        collectedRefSql,
       })
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
@@ -276,7 +281,7 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
 
     const csv = buildCsv(
       ["User", "Email", "Mobile", "Member / Non-member", "MRN", "MRN check", "Event", "Event date", "Committee", "Venue", "Mode",
-       "Status", "Registered at", "Attended at", "Payment", "Amount (Rs)", "Collected via", "Booked by"],
+       "Status", "Registered at", "Attended at", "Payment", "Amount (Rs)", "Collected via", "UTR / Ref", "Booked by"],
       rows,
       (r) => [
         r.user_name,
@@ -295,7 +300,8 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         r.attended_at,
         PAYMENT_LABEL[r.payment_state] ?? r.payment_state,
         r.seat_amount_paise ? (Number(r.seat_amount_paise) / 100).toFixed(2) : "",
-        r.collected_mode ? String(r.collected_mode).toUpperCase() : "",
+        modeLabel(r.collected_mode),
+        r.collected_ref ?? "",
         r.booked_by_name ?? "",
       ],
     );
@@ -329,6 +335,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         payment_state:        paymentStateSql,
         seat_amount_paise:    seatAmountSql,
         collected_mode:       collectedModeSql,
+        collected_ref:        collectedRefSql,
         booked_by_name:       bookedByNameSql,
         registered_at:        eventRegistrations.registered_at,
         attended_at:          eventRegistrations.attended_at,
@@ -360,7 +367,8 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
       status: STATUS_LABEL[String(r.status)] ?? String(r.status ?? ""),
       payment: PAYMENT_LABEL[r.payment_state] ?? r.payment_state ?? "",
       amount: r.seat_amount_paise ? Number(r.seat_amount_paise) : null,
-      collected_via: r.collected_mode ? String(r.collected_mode).toUpperCase() : "",
+      collected_via: modeLabel(r.collected_mode),
+      collected_ref: r.collected_ref ?? "",
       booked_by: r.booked_by_name ?? "",
       registered_at: r.registered_at,
       checked_in_at: r.attended_at,
@@ -394,7 +402,8 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         { header: "Status", key: "status", kind: "text", width: 12 },
         { header: "Payment", key: "payment", kind: "text", width: 20 },
         { header: "Amount", key: "amount", kind: "currency", width: 12 },
-        { header: "Collected via", key: "collected_via", kind: "text", width: 12 },
+        { header: "Collected via", key: "collected_via", kind: "text", width: 14 },
+        { header: "UTR / Ref", key: "collected_ref", kind: "text", width: 22 },
         { header: "Booked by", key: "booked_by", kind: "text", width: 22 },
         { header: "Registered on", key: "registered_at", kind: "datetime", width: 18 },
         { header: "Checked in at", key: "checked_in_at", kind: "datetime", width: 18 },
@@ -465,21 +474,22 @@ registrationsAdminRouter.post("/:id/collect", async (req: AuthedRequest, res, ne
   try {
     const id = trim(req.params.id);
     const mode = trim(req.body?.mode).toLowerCase();
-    if (!["cash", "upi"].includes(mode)) throw new ApiError(400, "Choose how it was paid: Cash or UPI.");
+    if (!["cash", "upi", "bank"].includes(mode)) throw new ApiError(400, "Choose how it was paid: Cash, UPI or Bank transfer.");
+    const reference = cleanCollectReference(req.body?.reference);
     const [reg] = await db.select({ id: eventRegistrations.id, payment_id: eventRegistrations.payment_id, event_id: eventRegistrations.event_id })
       .from(eventRegistrations).where(and(eq(eventRegistrations.id, id), isNull(eventRegistrations.deleted_at))).limit(1);
     if (!reg) throw new ApiError(404, "Registration not found");
     if (!reg.payment_id) throw new ApiError(400, "This seat has no payment to collect.");
-    const payment = await collectVenuePayment(reg.payment_id, mode, null, req.user!.id);
+    const payment = await collectVenuePayment(reg.payment_id, mode, reference, req.user!.id);
     const seats = await db.select({ id: eventRegistrations.id }).from(eventRegistrations)
       .where(and(eq(eventRegistrations.payment_id, reg.payment_id), isNull(eventRegistrations.deleted_at)));
     await logAudit({
       entity_type: "payment", entity_id: payment.id, action: "venue_collected",
       actor: { user_id: req.user!.id, ip: req.ip },
-      after: { mode, amount_paise: payment.amount_paise, seats: seats.length, event_id: reg.event_id },
-      note: `Collected Rs ${(payment.amount_paise / 100).toFixed(2)} at venue by ${mode.toUpperCase()} (${seats.length} seat${seats.length === 1 ? "" : "s"})`,
+      after: { mode, reference, amount_paise: payment.amount_paise, seats: seats.length, event_id: reg.event_id },
+      note: `Collected Rs ${(payment.amount_paise / 100).toFixed(2)} at venue by ${modeLabel(mode)}${reference ? ` ref ${reference}` : ""} (${seats.length} seat${seats.length === 1 ? "" : "s"})`,
     });
-    res.json({ ok: true, amount_paise: payment.amount_paise, seats: seats.length, mode });
+    res.json({ ok: true, amount_paise: payment.amount_paise, seats: seats.length, mode, reference });
   } catch (err) { handleApiError(err, res, next); }
 });
 

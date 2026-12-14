@@ -9,7 +9,7 @@
 
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
-import { events, eventRegistrations, payments } from "../../schema/index.js";
+import { events, eventRegistrations, payments, users } from "../../schema/index.js";
 import { ApiError } from "./apiError.js";
 import { notifyAsync } from "./notify.js";
 import { getEventOptions, setEventOptions } from "./eventOptions.js";
@@ -153,14 +153,39 @@ export async function settleVenueBookingPaidOnline(onlinePaymentId: string): Pro
 // Payments page (POST /admin/payments/:id/collect) and the event-day
 // Registrations page (POST /admin/registrations/:id/collect).
 // One payment row covers every seat of that booking.
-export const COLLECT_MODES = ["cash", "upi", "card", "cheque"] as const;
+export const COLLECT_MODES = ["cash", "upi", "bank", "card", "cheque"] as const;
+// Modes where money reached the institute's account — a UTR is required so
+// the treasurer can match it against the bank statement.
+export const REF_REQUIRED_MODES = ["upi", "bank"] as const;
+
+export function cleanCollectReference(raw: unknown): string | null {
+  const s = String(raw ?? "").trim().replace(/\s+/g, " ").slice(0, 60);
+  return s || null;
+}
 
 export async function collectVenuePayment(paymentId: string, mode: string, reference: string | null, byUserId: string) {
-  if (!(COLLECT_MODES as readonly string[]).includes(mode)) throw new ApiError(400, "Choose how the amount was paid: cash, UPI, card or cheque.");
+  if (!(COLLECT_MODES as readonly string[]).includes(mode)) throw new ApiError(400, "Choose how the amount was paid: cash, UPI, bank transfer, card or cheque.");
+  reference = cleanCollectReference(reference);
+  if ((REF_REQUIRED_MODES as readonly string[]).includes(mode)) {
+    if (!reference) throw new ApiError(400, "Enter the UTR / transaction reference for this payment.");
+    if (!/^[A-Za-z0-9][A-Za-z0-9 /-]{5,59}$/.test(reference)) throw new ApiError(400, "That UTR doesn't look right. Use letters and numbers only (at least 6).");
+  }
   const [payment] = await db.select().from(payments).where(eq(payments.id, paymentId)).limit(1);
   if (!payment) throw new ApiError(404, "Payment not found");
   if (payment.provider !== "pay_at_venue") throw new ApiError(400, "Only pay-at-venue payments can be marked as collected.");
   if (payment.status !== "pending") throw new ApiError(400, payment.status === "success" ? "Already collected." : `This payment is already '${payment.status}'.`);
+  // The same UTR can't settle two different bookings.
+  if (reference && mode !== "cash") {
+    const [dup] = await db.select({ id: payments.id, payer_name: users.name }).from(payments)
+      .leftJoin(users, eq(users.id, payments.payer_user_id))
+      .where(and(
+        eq(payments.status, "success"),
+        sql`${payments.id} <> ${paymentId}`,
+        sql`(upper(replace(${payments.metadata} ->> 'collected_reference', ' ', '')) = upper(replace(${reference}, ' ', ''))
+             OR upper(replace(${payments.upi_utr}, ' ', '')) = upper(replace(${reference}, ' ', '')))`,
+      )).limit(1);
+    if (dup) throw new ApiError(409, `This UTR is already recorded for another booking${dup.payer_name ? ` (${dup.payer_name})` : ""}. Check the number.`);
+  }
   const [row] = await db.update(payments).set({
     status: "success",
     verified_by: byUserId,
