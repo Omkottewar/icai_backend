@@ -7,6 +7,7 @@ import { collectVenuePayment } from "../../lib/payAtVenue.js";
 import { logAudit } from "../../lib/audit.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
+import { sendReport } from "../../lib/reportsXlsx.js";
 import { notTestUser } from "../../lib/testAccounts.js";
 
 export const registrationsAdminRouter = Router();
@@ -135,19 +136,7 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
 
     const conds = buildRegistrationFilters(req.query as any);
 
-    // Whitelisted sort column → SQL expression. Anything unknown falls
-    // back to registered_at so a URL tweak can't 500 the endpoint.
-    const orderExpr = (() => {
-      const isAsc = dir === "asc";
-      switch (sort) {
-        case "event_starts_at": return isAsc ? asc(events.starts_at)             : desc(events.starts_at);
-        case "user_name":       return isAsc ? asc(users.name)                    : desc(users.name);
-        case "event_title":     return isAsc ? asc(events.title)                  : desc(events.title);
-        case "status":          return isAsc ? asc(eventRegistrations.status)     : desc(eventRegistrations.status);
-        case "attended_at":     return isAsc ? asc(eventRegistrations.attended_at): desc(eventRegistrations.attended_at);
-        default:                return isAsc ? asc(eventRegistrations.registered_at) : desc(eventRegistrations.registered_at);
-      }
-    })();
+    const orderExpr = registrationOrder(sort, dir);
 
     const rows = await db
       .select({
@@ -184,7 +173,7 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
       .leftJoin(users, eq(users.id, eventRegistrations.user_id))
       .leftJoin(payments, eq(payments.id, eventRegistrations.payment_id))
       .where(and(...conds))
-      .orderBy(orderExpr)
+      .orderBy(...orderExpr)
       .limit(pageSize)
       .offset((page - 1) * pageSize);
 
@@ -199,6 +188,27 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
     res.json({ rows, total, page, pageSize });
   } catch (err) { handleApiError(err, res, next); }
 });
+
+// Whitelisted sort column → SQL. Unknown keys fall back to registration
+// time so a URL tweak can't 500 the endpoint. Ties are broken by
+// registration time (newest first) so paging is stable.
+// Used by the list AND the Excel download, so the file matches the screen.
+function registrationOrder(sort: string, dir: string) {
+  const isAsc = dir === "asc";
+  const by = (e: any) => (isAsc ? sql`${e} ASC NULLS LAST` : sql`${e} DESC NULLS LAST`);
+  const tie = desc(eventRegistrations.registered_at);
+  switch (sort) {
+    case "event_starts_at": return [by(events.starts_at), tie];
+    case "user_name":       return [by(sql`lower(${users.name})`), tie];
+    case "event_title":     return [by(sql`lower(${events.title})`), tie];
+    case "status":          return [by(eventRegistrations.status), tie];
+    case "attended_at":     return [by(eventRegistrations.attended_at), tie];
+    case "amount":          return [by(seatAmountSql), tie];
+    case "payment":         return [by(paymentStateSql), tie];
+    case "member_type":     return [by(memberTypeSql), tie];
+    default:                return [by(eventRegistrations.registered_at)];
+  }
+}
 
 // ─── GET /api/admin/registrations/_meta/events ────────────────────────────
 // Lightweight event list for the multi-select event picker on this page.
@@ -291,6 +301,106 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
     );
 
     sendCsv(res, "registrations", csv);
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── GET /api/admin/registrations/export.xlsx ────────────────────────────
+// The same list as an Excel file — same filters AND same sort order as the
+// screen, with formatted dates, ₹ amounts and a totals row.
+registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
+  try {
+    const conds = buildRegistrationFilters(req.query as any);
+    const sort = trim(req.query.sort) || "registered_at";
+    const dir  = trim(req.query.dir).toLowerCase() === "asc" ? "asc" : "desc";
+
+    const raw = await db
+      .select({
+        user_name:            users.name,
+        user_email:           users.email,
+        user_phone:           users.phone,
+        member_type:          memberTypeSql,
+        mrn:                  mrnSql,
+        mrn_in_directory:     users.signup_mrn_in_directory,
+        event_title:          events.title,
+        event_starts_at:      events.starts_at,
+        event_committee_name: committees.name,
+        event_venue:          events.venue,
+        status:               eventRegistrations.status,
+        payment_state:        paymentStateSql,
+        seat_amount_paise:    seatAmountSql,
+        collected_mode:       collectedModeSql,
+        booked_by_name:       bookedByNameSql,
+        registered_at:        eventRegistrations.registered_at,
+        attended_at:          eventRegistrations.attended_at,
+      })
+      .from(eventRegistrations)
+      .leftJoin(events, eq(events.id, eventRegistrations.event_id))
+      .leftJoin(committees, eq(committees.id, events.committee_id))
+      .leftJoin(users, eq(users.id, eventRegistrations.user_id))
+      .leftJoin(payments, eq(payments.id, eventRegistrations.payment_id))
+      .where(and(...conds))
+      .orderBy(...registrationOrder(sort, dir))
+      .limit(20_000);
+
+    const STATUS_LABEL: Record<string, string> = {
+      registered: "Registered", waitlisted: "Waitlisted", attended: "Attended",
+      no_show: "No-show", cancelled: "Cancelled",
+    };
+    const rows = raw.map((r, i) => ({
+      n: i + 1,
+      name: r.user_name ?? "",
+      email: r.user_email ?? "",
+      phone: r.user_phone ?? "",
+      member: r.member_type === "member" ? "Member" : r.member_type === "non_member" ? "Non-member" : "",
+      mrn: r.mrn ?? "",
+      mrn_check: r.member_type === "member" && r.mrn_in_directory === false ? "Not in ICAI list — verify" : "",
+      event: r.event_title ?? "",
+      event_date: r.event_starts_at,
+      committee: r.event_committee_name ?? "",
+      status: STATUS_LABEL[String(r.status)] ?? String(r.status ?? ""),
+      payment: PAYMENT_LABEL[r.payment_state] ?? r.payment_state ?? "",
+      amount: r.seat_amount_paise ? Number(r.seat_amount_paise) : null,
+      collected_via: r.collected_mode ? String(r.collected_mode).toUpperCase() : "",
+      booked_by: r.booked_by_name ?? "",
+      registered_at: r.registered_at,
+      checked_in_at: r.attended_at,
+    }));
+
+    // Sub-title: which event(s) and filters this file covers.
+    const titles = Array.from(new Set(rows.map((r) => r.event).filter(Boolean)));
+    const parts: string[] = [titles.length === 1 ? titles[0] : `${titles.length} events`];
+    const statusQ = trim(req.query.status); const payQ = trim(req.query.payment); const q = trim(req.query.q);
+    if (statusQ) parts.push(`Status: ${STATUS_LABEL[statusQ] ?? statusQ}`);
+    if (payQ) parts.push(`Payment: ${PAYMENT_LABEL[payQ] ?? payQ}`);
+    if (q) parts.push(`Search: "${q}"`);
+
+    await sendReport(res, {
+      filename: `registrations-${new Date().toISOString().slice(0, 10)}`,
+      title: "Event registrations",
+      subtitle: parts.join(" · "),
+      sheetName: "Registrations",
+      showTotals: true,
+      columns: [
+        { header: "#", key: "n", kind: "number", width: 6, skipTotal: true },
+        { header: "Name", key: "name", kind: "text", width: 28 },
+        { header: "Email", key: "email", kind: "text", width: 30 },
+        { header: "Mobile", key: "phone", kind: "text", width: 14 },
+        { header: "Member / Non-member", key: "member", kind: "text", width: 14 },
+        { header: "MRN", key: "mrn", kind: "text", width: 10 },
+        { header: "MRN check", key: "mrn_check", kind: "text", width: 22 },
+        { header: "Event", key: "event", kind: "text", width: 40 },
+        { header: "Event date", key: "event_date", kind: "datetime", width: 18 },
+        { header: "Committee", key: "committee", kind: "text", width: 24 },
+        { header: "Status", key: "status", kind: "text", width: 12 },
+        { header: "Payment", key: "payment", kind: "text", width: 20 },
+        { header: "Amount", key: "amount", kind: "currency", width: 12 },
+        { header: "Collected via", key: "collected_via", kind: "text", width: 12 },
+        { header: "Booked by", key: "booked_by", kind: "text", width: 22 },
+        { header: "Registered on", key: "registered_at", kind: "datetime", width: 18 },
+        { header: "Checked in at", key: "checked_in_at", kind: "datetime", width: 18 },
+      ],
+      rows,
+    });
   } catch (err) { handleApiError(err, res, next); }
 });
 
