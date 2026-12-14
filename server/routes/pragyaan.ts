@@ -76,8 +76,9 @@ const chatLimiter = rateLimit({
     return user ? `u:${user.id}` : `ip:${ipKeyGenerator(req.ip ?? "")}`;
   },
   message: {
-    error: "rate_limited",
+    error: "Too many requests. Please wait a moment and try again.",
     message: "Too many requests. Please wait a moment and try again.",
+    code: "rate_limited",
   },
 });
 
@@ -92,7 +93,7 @@ const feedbackLimiter = rateLimit({
     const user = (req as AuthedRequest).user;
     return user ? `u:${user.id}` : `ip:${ipKeyGenerator(req.ip ?? "")}`;
   },
-  message: { error: "rate_limited", message: "Too many feedback submissions. Please wait a moment." },
+  message: { error: "Too many feedback submissions. Please wait a moment.", message: "Too many feedback submissions. Please wait a moment.", code: "rate_limited" },
 });
 
 // ─── role-keyed starter questions (static; no table — P1-2) ─────────────────

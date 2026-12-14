@@ -39,8 +39,9 @@ const submissionLimiter = rateLimit({
   windowMs: 60 * 60 * 1000, // 1 hour
   limit: 5,
   message: {
-    error: "rate_limited",
+    error: "Too many submissions from this IP. Please wait a bit and try again.",
     message: "Too many submissions from this IP. Please wait a bit and try again.",
+    code: "rate_limited",
   },
 });
 

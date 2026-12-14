@@ -34,8 +34,9 @@ const submissionLimiter = rateLimit({
   // rotate through addresses inside their prefix to bypass the limit.
   keyGenerator: (req: any) => req.user?.id ?? ipKeyGenerator(req.ip),
   message: {
-    error: "rate_limited",
+    error: "You've submitted a few mentorship requests recently. Please wait an hour before submitting another.",
     message: "You've submitted a few mentorship requests recently. Please wait an hour before submitting another.",
+    code: "rate_limited",
   },
 });
 

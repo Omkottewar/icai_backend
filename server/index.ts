@@ -76,12 +76,16 @@ import { migratePrivateFiles } from "./lib/privateFilesMigration.js";
 
 const app = express();
 
-// The API sits behind a reverse proxy on every cloud host (Render, Railway,
-// Fly, nginx, etc.). Without this, req.ip resolves to the proxy's own address
-// and every request looks like it came from one IP — which trips the rate
-// limiters for everyone at once. One hop = trust the immediate proxy only,
-// safe in dev (no forwarded header) and in any single-proxy deployment.
-app.set("trust proxy", 1);
+// The API sits behind TWO proxies in production: browser → Vercel (the
+// /api rewrite on nagpur.icai.org) → Fly's edge → this server. With
+// "trust proxy" = 1, req.ip was the last proxy's address (a Fly edge IP),
+// so every visitor shared one IP and one rate-limit bucket — a busy evening
+// locked everyone out ("rate_limited"). Trusting the forwarded chain makes
+// req.ip the visitor's own address (the first X-Forwarded-For entry).
+// A function (not `true`) so express-rate-limit doesn't flag it; someone
+// calling the Fly URL directly could fake the header, which only affects
+// their own rate-limit bucket.
+app.set("trust proxy", () => true);
 
 // Response timing: every API response carries `Server-Timing: app;dur=<ms>`
 // (visible in the browser's Network tab), and anything slower than 1.5 s is

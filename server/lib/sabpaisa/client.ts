@@ -13,6 +13,7 @@
 
 import { randomBytes } from "node:crypto";
 import { sabpaisaConfig } from "./config.js";
+import { sabpaisaPost } from "./relay.js";
 import { sabpaisaEncrypt, sabpaisaDecrypt } from "./crypto.js";
 import { mapSabPaisaStatus, type SabPaisaInitRedirect, type SabPaisaOutcome, type SabPaisaResponse } from "./types.js";
 
@@ -103,12 +104,9 @@ export async function enquireTransaction(clientTxnId: string): Promise<{ outcome
     cfg.authKey, cfg.authIv, "api",
   );
 
-  const res = await fetch(cfg.enquiryUrl, {
-    method:  "POST",
-    headers: API_HEADERS,
-    body:    JSON.stringify({ clientCode: cfg.clientCode, statusTransEncData }),
-  });
-  const text = await res.text();
+  // Through the Mumbai relay (fixed, whitelisted IP) when SABPAISA_PROXY_URL is set.
+  const res = await sabpaisaPost(cfg.enquiryUrl, API_HEADERS, JSON.stringify({ clientCode: cfg.clientCode, statusTransEncData }));
+  const text = res.text;
   if ((res.status === 403 || res.status === 401) && /^\s*<(!doctype|html|!--)/i.test(text)) {
     throw new SabPaisaBlockedError(res.status);
   }
@@ -147,12 +145,9 @@ export async function refundTransaction(input: SabPaisaRefundInput): Promise<Sab
     `message=${clean(input.message, 200)}`,
   ].join("&");
 
-  const res = await fetch(cfg.refundUrl, {
-    method:  "POST",
-    headers: API_HEADERS,
-    body:    JSON.stringify({ clientCode: cfg.clientCode, refundQuery: sabpaisaEncrypt(plain, cfg.authKey, cfg.authIv, "api") }),
-  });
-  const text = await res.text();
+  const res = await sabpaisaPost(cfg.refundUrl, API_HEADERS,
+    JSON.stringify({ clientCode: cfg.clientCode, refundQuery: sabpaisaEncrypt(plain, cfg.authKey, cfg.authIv, "api") }));
+  const text = res.text;
   if (!res.ok) throw new Error(`SabPaisa refund HTTP ${res.status}: ${text.slice(0, 300)}`);
 
   let json: { apiStatusCode?: string; apiStatusDescription?: string; refundResponse?: string } = {};

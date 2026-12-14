@@ -27,8 +27,9 @@ const applyLimiter = rateLimit({
   limit: 6,
   keyGenerator: (req: any) => req.user?.id ?? ipKeyGenerator(req.ip),
   message: {
-    error: "rate_limited",
+    error: "You've applied to several scholarships recently. Please wait an hour and try again.",
     message: "You've applied to several scholarships recently. Please wait an hour and try again.",
+    code: "rate_limited",
   },
 });
 
@@ -42,8 +43,9 @@ const uploadLimiter = rateLimit({
   limit: 12,
   keyGenerator: (req: any) => req.user?.id ?? ipKeyGenerator(req.ip),
   message: {
-    error: "rate_limited",
+    error: "Too many uploads recently. Wait a bit before trying again.",
     message: "Too many uploads recently. Wait a bit before trying again.",
+    code: "rate_limited",
   },
 });
 

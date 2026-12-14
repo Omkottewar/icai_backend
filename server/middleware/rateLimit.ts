@@ -13,7 +13,7 @@ const hours   = (n: number) => n * 60 * 60 * 1000;
 const baseOpts = {
   standardHeaders: "draft-7" as const,
   legacyHeaders: false,
-  message: { error: "rate_limited", message: "Too many requests. Please wait a bit and try again." },
+  message: { error: "Too many requests. Please wait a bit and try again.", message: "Too many requests. Please wait a bit and try again.", code: "rate_limited" },
 };
 
 /** Sign-in: 10 attempts per 15 min per IP. Tighter than Auth0 to fail fast. */

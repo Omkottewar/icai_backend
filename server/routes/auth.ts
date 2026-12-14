@@ -118,7 +118,7 @@ authRouter.post("/login", loginLimiter, sameOrigin, async (req, res, next) => {
           });
         }
         if (e.code === "too_many_attempts") {
-          return res.status(429).json({ error: "rate_limited", message: "Too many sign-in attempts. Please try again in a few minutes." });
+          return res.status(429).json({ error: "Too many sign-in attempts. Please try again in a few minutes.", message: "Too many sign-in attempts. Please try again in a few minutes.", code: "rate_limited" });
         }
         return res.status(401).json({ error: "auth_failed", message: e.description ?? "Sign-in failed." });
       }

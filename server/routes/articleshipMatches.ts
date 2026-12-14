@@ -53,8 +53,9 @@ const submissionLimiter = rateLimit({
   // ipKeyGenerator normalises IPv6 to a /64 bucket for correct dedup.
   keyGenerator: (req: any) => req.user?.id ?? ipKeyGenerator(req.ip),
   message: {
-    error: "rate_limited",
+    error: "You've updated your articleship preferences several times recently. Please wait an hour and try again.",
     message: "You've updated your articleship preferences several times recently. Please wait an hour and try again.",
+    code: "rate_limited",
   },
 });
 
@@ -65,8 +66,9 @@ const cvUploadLimiter = rateLimit({
   limit: 6,
   keyGenerator: (req: any) => req.user?.id ?? ipKeyGenerator(req.ip),
   message: {
-    error: "rate_limited",
+    error: "Too many CV uploads recently. Wait a bit before trying again.",
     message: "Too many CV uploads recently. Wait a bit before trying again.",
+    code: "rate_limited",
   },
 });
 

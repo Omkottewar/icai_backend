@@ -36,10 +36,12 @@ const OTP_TTL_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const MAX_CODES_PER_MRN_PER_HOUR = 5;
 
+// Per visitor (real IP — see "trust proxy" in index.ts). 60 so the branch
+// desk can book several members from one office connection.
 const lookupLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, limit: 30,
+  windowMs: 15 * 60 * 1000, limit: 60,
   standardHeaders: "draft-7", legacyHeaders: false,
-  message: { error: "rate_limited", message: "Too many attempts. Please wait a few minutes and try again." },
+  message: { error: "Too many attempts. Please wait a few minutes and try again.", message: "Too many attempts. Please wait a few minutes and try again.", code: "rate_limited" },
 });
 
 // The table is also created by migration 0107; doing it here means the
