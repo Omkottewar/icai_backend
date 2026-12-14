@@ -19,6 +19,7 @@ import {
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { currentFy } from "../lib/fy.js";
 import { storage } from "../lib/storage.js";
+import { getMemberFirm } from "../lib/memberFirm.js";
 
 export const dashboardRouter = Router();
 
@@ -206,7 +207,7 @@ dashboardRouter.get("/", requireUser, async (req: AuthedRequest, res, next) => {
           and(eq(memberProfiles.user_id, user.id), isNull(memberProfiles.deleted_at)),
         )
         .limit(1);
-      const profile = profileRow ?? null;
+      const profile = profileRow ? { ...profileRow, ...(await getMemberFirm(user.id)) } : null;
 
       const fy = currentFy(now);
 
@@ -396,6 +397,8 @@ dashboardRouter.get("/", requireUser, async (req: AuthedRequest, res, next) => {
               address: profile.address,
               city: profile.city,
               pincode: profile.pincode,
+              firm_name: profile.firm_name,
+              firm_gstin: profile.firm_gstin,
               areas_of_practice: profile.areas_of_practice,
               cpe_credits: profile.cpe_credits,
               phone: profile.phone,

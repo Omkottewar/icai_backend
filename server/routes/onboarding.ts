@@ -12,6 +12,7 @@ import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
 import { alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { applyNameParts, readNameParts } from "../lib/nameParts.js";
+import { readMemberFirm, saveMemberFirm, stashMemberFirm } from "../lib/memberFirm.js";
 
 export const onboardingRouter = Router();
 
@@ -49,6 +50,12 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
     const role = user.primary_role;
 
     const { name, phone } = validateCommon(req.body);
+    // Optional firm name + GSTIN for members (checked before saving anything).
+    let firm: ReturnType<typeof readMemberFirm> = {};
+    if (role === "member") {
+      try { firm = readMemberFirm(req.body ?? {}); }
+      catch (e: any) { throw new ApiError(400, e?.message || "GSTIN doesn't look right"); }
+    }
 
     // Members: check the MRN against the ICAI member list. Covers Google
     // sign-ups, which give their MRN here rather than on the sign-up form.
@@ -177,6 +184,11 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
 
     // First / middle / surname exactly as typed on the form.
     await applyNameParts("users", user.id, readNameParts(req.body?.name_parts));
+    if (role === "member" && (firm.firm_name || firm.firm_gstin)) {
+      // Saved on the profile if it's linked now, otherwise held until it is.
+      const saved = await saveMemberFirm(user.id, firm);
+      if (!saved) await stashMemberFirm(user.email, firm);
+    }
 
     res.json({ ok: true, redirect: user.primary_role === "employer" ? "/employer" : "/dashboard" });
   } catch (err) {

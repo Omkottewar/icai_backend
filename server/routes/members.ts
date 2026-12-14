@@ -4,6 +4,7 @@ import { db } from "../../db/client.js";
 import { users, memberProfiles, icaiMemberMaster } from "../../schema/index.js";
 import { requireUser, optionalUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { handleApiError, trim, ApiError } from "../lib/apiError.js";
+import { getMemberFirm, readMemberFirm, saveMemberFirm } from "../lib/memberFirm.js";
 
 export const membersRouter = Router();
 
@@ -169,6 +170,8 @@ membersRouter.patch("/profile", async (req: AuthedRequest, res, next) => {
     }
 
     const body = req.body ?? {};
+    // Optional firm name + GSTIN — checked before anything is saved.
+    const firm = readMemberFirm(body);
 
     // ─── users-table fields ────────────────────────────────────────
     const userUpdate: Record<string, unknown> = {};
@@ -245,6 +248,8 @@ membersRouter.patch("/profile", async (req: AuthedRequest, res, next) => {
       }
     }
 
+    await saveMemberFirm(user.id, firm);
+
     // Re-read the freshly-joined profile so the client can swap state in
     // place without a second round-trip.
     const [row] = await db
@@ -268,6 +273,6 @@ membersRouter.patch("/profile", async (req: AuthedRequest, res, next) => {
       .where(and(eq(users.id, user.id), isNull(memberProfiles.deleted_at)))
       .limit(1);
 
-    res.json({ ok: true, profile: row ?? null });
+    res.json({ ok: true, profile: row ? { ...row, ...(await getMemberFirm(user.id)) } : null });
   } catch (err) { handleApiError(err, res, next); }
 });

@@ -70,6 +70,7 @@ import { paymentsRouter } from "./routes/payments.js";
 import { sabpaisaPaymentsRouter } from "./routes/payments-sabpaisa.js";
 import { ensureTestAccountsColumn } from "./lib/testAccounts.js";
 import { ensureNamePartsColumns } from "./lib/nameParts.js";
+import { ensureMemberFirmColumns } from "./lib/memberFirm.js";
 import { mediaRouter } from "./routes/media.js";
 import { PRIVATE_FOLDERS, publicStoragePrefix } from "./lib/storage.js";
 import { migratePrivateFiles } from "./lib/privateFilesMigration.js";
@@ -359,6 +360,7 @@ const bindHost = "0.0.0.0";
 // Make sure users.is_test exists before anything filters on it.
 ensureTestAccountsColumn().catch((e) => console.error("[boot] users.is_test column", e)); // eslint-disable-line no-console
 ensureNamePartsColumns().catch((e) => console.error("[boot] name parts columns", e)); // eslint-disable-line no-console
+ensureMemberFirmColumns().catch((e) => console.error("[boot] member firm columns", e)); // eslint-disable-line no-console
 
 const server = app.listen(port, bindHost, () => {
   // eslint-disable-next-line no-console

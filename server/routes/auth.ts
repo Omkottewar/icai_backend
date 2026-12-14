@@ -32,6 +32,7 @@ import { db } from "../../db/client.js";
 import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles } from "../../schema/index.js";
 import { hasLogin, sendCreateLoginEmailTo } from "../lib/loginInvite.js";
 import { applyNameParts, readNameParts } from "../lib/nameParts.js";
+import { getMemberFirm, readMemberFirm, stashMemberFirm } from "../lib/memberFirm.js";
 
 export const authRouter = Router();
 
@@ -282,6 +283,11 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
     if (!parsedRole) {
       return res.status(400).json({ error: "invalid_role", message: "Please pick a valid role." });
     }
+    // Optional firm details (members) — checked before the account is made.
+    let signupFirm: { firm_name?: string | null; firm_gstin?: string | null } = {};
+    try { signupFirm = parsedRole === "member" ? readMemberFirm(req.body ?? {}) : {}; }
+    catch (e) { return res.status(400).json({ error: "invalid_gstin", message: e instanceof Error ? e.message : "Invalid GSTIN" }); }
+
     // Our own password policy. Auth0 also enforces one â€” this is the floor.
     const pwError = validatePassword(password);
     if (pwError) {
@@ -362,6 +368,10 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
       throw e;
     }
 
+    // Optional firm name + GSTIN (members) — kept by email until the member
+    // profile exists, then moved onto it (lib/memberFirm.ts).
+    if (parsedRole === "member") await stashMemberFirm(email, signupFirm);
+
     // 2. Stash the intended role in a cookie so findOrCreateUserFromAuth0
     //    can stamp users.primary_role on the brand-new row.
     res.cookie(ROLE_COOKIE, parsedRole, tempCookieOpts);
@@ -401,6 +411,7 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
 
     // First / middle / surname exactly as typed on the form.
     await applyNameParts("users", result.user.id, readNameParts(req.body?.name_parts));
+    if (parsedRole === "member") await getMemberFirm(result.user.id); // moves the firm details onto the profile if it's linked already
 
     // Persist the declared MRN + directory-match flag on the freshly-created
     // users row so the branch admin sees it on Sign-up approvals. Applies to
