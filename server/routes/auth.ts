@@ -296,8 +296,13 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
         });
       }
       signupMrnInDirectory = await mrnInDirectory(signupMrn);
-      // One membership number, one account.
-      const own = await mrnOwnership(signupMrn, email);
+      // One membership number, one account. A member who first booked an
+      // event with just their MRN already has an account with this email
+      // (no login yet) — that's their own account, so it isn't "taken";
+      // the login links to it once the email is verified.
+      const [sameEmail] = await db.select({ id: users.id }).from(users)
+        .where(sql`lower(${users.email}) = lower(${String(email).trim()}) AND ${users.deleted_at} IS NULL`).limit(1);
+      const own = await mrnOwnership(signupMrn, email, sameEmail?.id ?? null);
       if (own.taken) {
         return res.status(409).json({ error: "mrn_taken", message: MRN_TAKEN_MESSAGE });
       }
