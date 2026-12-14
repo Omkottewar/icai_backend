@@ -31,6 +31,7 @@ import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirec
 import { db } from "../../db/client.js";
 import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles } from "../../schema/index.js";
 import { hasLogin, sendCreateLoginEmailTo } from "../lib/loginInvite.js";
+import { applyNameParts, readNameParts } from "../lib/nameParts.js";
 
 export const authRouter = Router();
 
@@ -397,6 +398,9 @@ authRouter.post("/signup", signupLimiter, sameOrigin, async (req, res, next) => 
     }
 
     res.clearCookie(ROLE_COOKIE, clearCookieOpts);
+
+    // First / middle / surname exactly as typed on the form.
+    await applyNameParts("users", result.user.id, readNameParts(req.body?.name_parts));
 
     // Persist the declared MRN + directory-match flag on the freshly-created
     // users row so the branch admin sees it on Sign-up approvals. Applies to

@@ -28,6 +28,7 @@ import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sendEmail } from "../lib/email.js";
 import { signGuestToken, verifyGuestToken } from "../lib/memberGuest.js";
+import { applyNameParts, readNameParts } from "../lib/nameParts.js";
 
 export const memberVerifyRouter = Router();
 
@@ -248,7 +249,7 @@ memberVerifyRouter.post("/start-new", lookupLimiter, async (req: AuthedRequest, 
     // Also refuse a number another account gave at sign-up (one MRN, one account).
     if ((await mrnOwnership(mrn, email)).taken) throw new ApiError(409, MRN_TAKEN_MESSAGE);
 
-    const otp_id = await issueCode({ purpose: "new", mrn, email, name, pending: { name, email, phone } });
+    const otp_id = await issueCode({ purpose: "new", mrn, email, name, pending: { name, email, phone, name_parts: readNameParts(req.body?.name_parts) } });
     res.json({ otp_id, masked: { email: maskEmail(email) } });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -259,8 +260,10 @@ memberVerifyRouter.post("/verify", lookupLimiter, async (req: AuthedRequest, res
     if (otp.purpose === "link") throw new ApiError(400, "Invalid code.");
 
     if (otp.purpose === "nonmember") {
-      const p = otp.pending as { name?: string; email?: string; phone?: string };
+      const p = otp.pending as { name?: string; email?: string; phone?: string; name_parts?: unknown };
       const u = await ensureNonMemberUser({ name: p.name || "Guest", email: p.email || otp.email, phone: p.phone });
+      // Only a brand-new account takes the typed name parts.
+      if (p.name && u.name === p.name) await applyNameParts("users", u.id, readNameParts(p.name_parts));
       return res.json({ guest_token: signGuestToken(u.id, ""), profile: profileOf(u, "") });
     }
 
@@ -269,8 +272,9 @@ memberVerifyRouter.post("/verify", lookupLimiter, async (req: AuthedRequest, res
       [user] = await db.select().from(users).where(and(eq(users.id, otp.user_id), isNull(users.deleted_at))).limit(1);
       if (!user) throw new ApiError(404, "Member record not found. Please start again.");
     } else {
-      const p = otp.pending as { name?: string; email?: string; phone?: string };
+      const p = otp.pending as { name?: string; email?: string; phone?: string; name_parts?: unknown };
       user = await ensureMemberUser(otp.mrn, { name: p.name || "Member", email: p.email || otp.email, phone: p.phone }, otp.purpose === "directory");
+      if (p.name && user.name === p.name) await applyNameParts("users", user.id, readNameParts(p.name_parts));
       // MRN typed by hand and not in the ICAI member list → tell the admins.
       if (otp.purpose === "new") alertUnlistedMember(user, otp.mrn, "Event registration (membership number check)");
     }
@@ -293,6 +297,7 @@ memberVerifyRouter.patch("/profile", async (req: AuthedRequest, res: Response, n
     if (phone) patch.phone = phone;
     const [u] = await db.update(users).set(patch).where(and(eq(users.id, claims.userId), isNull(users.deleted_at))).returning();
     if (!u) throw new ApiError(404, "Member record not found.");
+    if (name) await applyNameParts("users", u.id, readNameParts(req.body?.name_parts));
     res.json({ profile: profileOf(u, claims.mrn) });
   } catch (err) { handleApiError(err, res, next); }
 });
@@ -314,7 +319,7 @@ memberVerifyRouter.post("/non-member/start", lookupLimiter, async (req: AuthedRe
       if (mp) throw new ApiError(409, "This email belongs to an ICAI member. Please go back and choose \"ICAI member\".");
     }
 
-    const otp_id = await issueCode({ purpose: "nonmember", mrn: `nm:${email}`, email, name, pending: { name, email, phone } });
+    const otp_id = await issueCode({ purpose: "nonmember", mrn: `nm:${email}`, email, name, pending: { name, email, phone, name_parts: readNameParts(req.body?.name_parts) } });
     res.json({ otp_id, masked: { email: maskEmail(email) } });
   } catch (err) { handleApiError(err, res, next); }
 });

@@ -16,6 +16,7 @@ import { getEventOptions } from "../lib/eventOptions.js";
 import { isNonMemberRole } from "../lib/memberStatus.js";
 import { alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
 import { activeVenueSeats, amountForSeats, createVenueOnlinePayment } from "../lib/payAtVenue.js";
+import { applyNameParts, readNameParts, type NameParts } from "../lib/nameParts.js";
 
 // IST formatter used in notification copy. The events themselves store UTC;
 // users expect to see local time.
@@ -47,7 +48,7 @@ export const registrationsRouter = Router();
 
 // ─── Booking seats for people without a portal account ─────────────────────
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-type NewAttendee = { name: string; email: string; phone: string | null; mrn: string | null };
+type NewAttendee = { name: string; email: string; phone: string | null; mrn: string | null; name_parts: NameParts | null };
 
 function readNewAttendees(raw: unknown): NewAttendee[] {
   if (!Array.isArray(raw)) return [];
@@ -64,7 +65,7 @@ function readNewAttendees(raw: unknown): NewAttendee[] {
     if (mrnRaw && (mrnDigits.length < 4 || mrnDigits.length > 8)) throw new ApiError(400, `Membership number for ${name} doesn't look right.`);
     if (emails.has(email)) continue;
     emails.add(email);
-    out.push({ name, email, phone, mrn: mrnDigits || null });
+    out.push({ name, email, phone, mrn: mrnDigits || null, name_parts: readNameParts((a as any)?.name_parts) });
   }
   return out;
 }
@@ -123,6 +124,7 @@ async function resolveNewAttendees(list: NewAttendee[], how: string): Promise<st
       throw e;
     });
     if (a.mrn && inDir === false) alertUnlistedMember(created, a.mrn, how);
+    await applyNameParts("users", created.id, a.name_parts);
     ids.push(created.id);
   }
   return ids;

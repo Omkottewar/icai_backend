@@ -11,6 +11,7 @@ import {
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sameOrigin } from "../middleware/sameOrigin.js";
 import { alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
+import { applyNameParts, readNameParts } from "../lib/nameParts.js";
 
 export const onboardingRouter = Router();
 
@@ -173,6 +174,9 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
     if (mrnCheck?.alert) {
       alertUnlistedMember({ id: user.id, name, email: user.email, phone }, mrnCheck.mrn, "Onboarding form (after Google / social sign-in)");
     }
+
+    // First / middle / surname exactly as typed on the form.
+    await applyNameParts("users", user.id, readNameParts(req.body?.name_parts));
 
     res.json({ ok: true, redirect: user.primary_role === "employer" ? "/employer" : "/dashboard" });
   } catch (err) {

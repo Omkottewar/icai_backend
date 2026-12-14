@@ -25,6 +25,7 @@ import { optionalUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { bookingWriteLimiter } from "../middleware/rateLimit.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { buildInitRedirect, paiseToRupees } from "../lib/sabpaisa/client.js";
+import { applyNameParts, readNameParts } from "../lib/nameParts.js";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MIN_RUPEES = 100;
@@ -106,6 +107,7 @@ cabfContributionsRouter.post("/start", bookingWriteLimiter, optionalUser, async 
       VALUES (${req.user?.id ?? null}, ${c.name}, ${c.email}, ${c.phone}, ${c.mrn}, ${c.amount_paise},
               ${v.show_publicly}, ${v.show_amount}, 'online', now())
       RETURNING id`)) as unknown as Array<{ id: string }>;
+    await applyNameParts("cabf_contributions", row.id, readNameParts(req.body?.name_parts));
 
     const [payment] = await db.insert(payments).values({
       payer_user_id: req.user?.id ?? null,
