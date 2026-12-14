@@ -9,8 +9,52 @@ import type { AuthedRequest } from "../../middleware/requireUser.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
 import { notTestUser } from "../../lib/testAccounts.js";
+import { loginInviteSummary, listAccountsWithoutLogin, sendLoginInviteBatch } from "../../lib/loginInvite.js";
+import { sendReport } from "../../lib/reportsXlsx.js";
 
 export const usersAdminRouter = Router();
+
+// ─── Accounts without a login ("Create your login" invites) ──────────────
+// Members who booked with only their membership number have no login.
+//   GET  /login-invites              counts
+//   GET  /login-invites/export.xlsx  the list (Excel)
+//   POST /login-invites/send         email the next batch (once per person)
+usersAdminRouter.get("/login-invites", async (_req, res, next) => {
+  try { res.json(await loginInviteSummary()); } catch (err) { handleApiError(err, res, next); }
+});
+
+usersAdminRouter.get("/login-invites/export.xlsx", async (_req, res, next) => {
+  try {
+    const rows = await listAccountsWithoutLogin();
+    await sendReport(res, {
+      filename: `members-without-login-${new Date().toISOString().slice(0, 10)}.xlsx`,
+      title: "Members without a login",
+      subtitle: "Accounts created by booking an event with a membership number, not yet signed in",
+      sheetName: "Without login",
+      showTotals: false,
+      columns: [
+        { header: "Name", key: "name", kind: "text", width: 26 },
+        { header: "Email", key: "email", kind: "text", width: 32 },
+        { header: "Mobile", key: "phone", kind: "text", width: 14 },
+        { header: "MRN", key: "mrn", kind: "text", width: 10 },
+        { header: "Account created", key: "created_at", kind: "datetime", width: 18 },
+        { header: "Bookings", key: "bookings", kind: "number", width: 10 },
+        { header: "Events", key: "events", kind: "text", width: 50 },
+        { header: "Invite email", key: "invite_status", kind: "text", width: 12 },
+        { header: "Invite sent at", key: "invite_sent_at", kind: "datetime", width: 18 },
+      ],
+      rows: rows.map((r) => ({ ...r, invite_status: r.invite_status ?? "not sent" })),
+    });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+usersAdminRouter.post("/login-invites/send", async (req: AuthedRequest, res, next) => {
+  try {
+    if (req.body?.confirm !== true) throw new ApiError(400, "Confirm before sending.");
+    const since = req.body?.retry_failed_before ? new Date(String(req.body.retry_failed_before)) : null;
+    res.json(await sendLoginInviteBatch(req.user!.id, 20, since && !Number.isNaN(since.getTime()) ? since : null));
+  } catch (err) { handleApiError(err, res, next); }
+});
 
 // â”€â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 

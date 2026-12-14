@@ -29,8 +29,8 @@ import { loginLimiter, signupLimiter, forgotPasswordLimiter, resendVerificationL
 import { validatePassword } from "../auth/password.js";
 import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { db } from "../../db/client.js";
-import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles, oauthLinks } from "../../schema/index.js";
-import { sendEmail } from "../lib/email.js";
+import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles } from "../../schema/index.js";
+import { hasLogin, sendCreateLoginEmailTo } from "../lib/loginInvite.js";
 
 export const authRouter = Router();
 
@@ -481,35 +481,12 @@ authRouter.post("/resend-verification", resendVerificationLimiter, sameOrigin, a
 
 async function sendCreateLoginEmail(rawEmail: string): Promise<void> {
   const e = rawEmail.trim();
-  const [u] = await db.select({ id: users.id, name: users.name, email: users.email, primary_role: users.primary_role, status: users.status })
+  const [u] = await db.select({ id: users.id, name: users.name, email: users.email, status: users.status })
     .from(users)
     .where(sql`lower(${users.email}) = lower(${e}) AND ${users.deleted_at} IS NULL`).limit(1);
   if (!u || u.status === "suspended") return;
-  const [link] = await db.select({ id: oauthLinks.id }).from(oauthLinks)
-    .where(and(eq(oauthLinks.user_id, u.id), eq(oauthLinks.provider, "auth0"))).limit(1);
-  if (link) return; // has a login — the normal reset email applies
-  const [mp] = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles)
-    .where(and(eq(memberProfiles.user_id, u.id), isNull(memberProfiles.deleted_at))).limit(1);
-  const qs = new URLSearchParams({ email: u.email });
-  if (mp?.mrn) qs.set("mrn", mp.mrn);
-  const signupUrl = `${appUrl().replace(/\/$/, "")}/signup?${qs.toString()}`;
-  const name = (u.name || "Member").replace(/[<>&]/g, "");
-  await sendEmail({
-    to: u.email,
-    subject: "Create your login — ICAI Nagpur Branch",
-    body:
-      `Dear ${name},\n\n` +
-      `You asked to reset your password, but you haven't created a login yet — your account was set up when you booked an event with your membership number.\n\n` +
-      `Create your login (use this same email) here:\n${signupUrl}\n\n` +
-      `Or sign in with "Continue with Google" using ${u.email}.\n\n` +
-      `Your bookings stay linked to your account.\n\nICAI Nagpur Branch`,
-    html:
-      `<p>Dear ${name},</p>` +
-      `<p>You asked to reset your password, but you haven't created a login yet — your account was set up when you booked an event with your membership number.</p>` +
-      `<p><a href="${signupUrl}" style="display:inline-block;padding:10px 18px;background:#1e3a8a;color:#fff;border-radius:6px;text-decoration:none;font-weight:600">Create your login</a></p>` +
-      `<p>Or sign in with <strong>Continue with Google</strong> using ${u.email}.</p>` +
-      `<p>Your bookings stay linked to your account.</p><p>ICAI Nagpur Branch</p>`,
-  });
+  if (await hasLogin(u.id)) return; // has a login — the normal reset email applies
+  await sendCreateLoginEmailTo(u, "reset");
 }
 
 authRouter.post("/forgot-password", forgotPasswordLimiter, sameOrigin, async (req, res, next) => {
