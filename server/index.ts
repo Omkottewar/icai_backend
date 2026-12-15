@@ -68,6 +68,7 @@ import { scholarshipsRouter } from "./routes/scholarships.js";
 import { speakerEventsRouter } from "./routes/speakerEvents.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { sabpaisaPaymentsRouter } from "./routes/payments-sabpaisa.js";
+import { sabpaisaV2PublicRouter } from "./routes/payments-sabpaisa-v2.js";
 import { ensureTestAccountsColumn } from "./lib/testAccounts.js";
 import { ensureNamePartsColumns } from "./lib/nameParts.js";
 import { ensureMemberFirmColumns } from "./lib/memberFirm.js";
@@ -107,6 +108,10 @@ app.use((req, res, next) => {
   });
   next();
 });
+
+// SabPaisa v2 test endpoints read their own (raw) bodies — webhook signature
+// is over the exact bytes — so they mount before the JSON parsers below.
+app.use("/api/payments/sabpaisa-v2", sabpaisaV2PublicRouter);
 
 // Layered JSON body limits — the express.json middleware is idempotent
 // (it no-ops when req.body is already parsed), so mounting bigger-limit

@@ -46,6 +46,7 @@ import { auditAdminRouter } from "./audit.js";
 import { cabfAdminRouter } from "./cabf.js";
 import { cabfContributionsAdminRouter } from "../cabfContributions.js";
 import { paymentsAdminRouter } from "./payments.js";
+import { sabpaisaV2TestRouter } from "./sabpaisaV2Test.js";
 import { icaiDirectoryAdminRouter } from "./icaiDirectory.js";
 import {
   studentSuggestionsAdminRouter,
@@ -167,6 +168,8 @@ adminRouter.use("/insights", insightsAdminRouter);
 adminRouter.use("/cabf", cabfAdminRouter);
 // CABF contributions: treasurer manages; branch leaders can view and moderate.
 adminRouter.use("/cabf-contributions", cabfContributionsAdminRouter);
+// SabPaisa v2 test panel (admin only) — before /payments so "/test-v2" isn't read as a payment id.
+adminRouter.use("/payments/test-v2", adminOnly as Mw, sabpaisaV2TestRouter);
 adminRouter.use("/payments", paymentsAdminRouter);
 adminRouter.use("/icai-directory", icaiDirectoryAdminRouter);
 adminRouter.use("/student-suggestions", studentSuggestionsAdminRouter);

@@ -54,10 +54,16 @@ function openTunnel(proxy: URL, host: string, port: number, timeoutMs: number): 
  * otherwise. Returns the status and body text (callers parse JSON).
  */
 export async function sabpaisaPost(url: string, headers: Record<string, string>, body: string, timeoutMs = 20_000): Promise<{ status: number; ok: boolean; text: string }> {
+  return sabpaisaRequest("POST", url, headers, body, timeoutMs);
+}
+
+/** Any method (GET/POST) to a SabPaisa API URL — through the relay when configured. */
+export async function sabpaisaRequest(method: "GET" | "POST", url: string, headers: Record<string, string>, body = "", timeoutMs = 20_000): Promise<{ status: number; ok: boolean; text: string }> {
   const proxy = sabpaisaProxyUrl();
   const u = new URL(url);
+  const sendBody = method !== "GET";
   if (!proxy || !isSabPaisaHost(u.hostname)) {
-    const res = await fetch(url, { method: "POST", headers, body, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(url, { method, headers, body: sendBody ? body : undefined, signal: AbortSignal.timeout(timeoutMs) });
     return { status: res.status, ok: res.ok, text: await res.text() };
   }
 
@@ -68,8 +74,8 @@ export async function sabpaisaPost(url: string, headers: Record<string, string>,
       host: u.hostname,
       port,
       path: u.pathname + u.search,
-      method: "POST",
-      headers: { ...headers, "Content-Length": Buffer.byteLength(body).toString() },
+      method,
+      headers: sendBody ? { ...headers, "Content-Length": Buffer.byteLength(body).toString() } : headers,
       // TLS to SabPaisa itself, inside the tunnel (certificate checked as usual).
       agent: false,
       createConnection: () => tls.connect({ socket, servername: u.hostname }),
@@ -85,6 +91,6 @@ export async function sabpaisaPost(url: string, headers: Record<string, string>,
     });
     req.once("timeout", () => req.destroy(new Error("SabPaisa request timed out")));
     req.once("error", reject);
-    req.end(body);
+    if (sendBody) req.end(body); else req.end();
   });
 }
