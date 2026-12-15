@@ -13,6 +13,7 @@ import { events, eventRegistrations, payments, users } from "../../schema/index.
 import { ApiError } from "./apiError.js";
 import { notifyAsync } from "./notify.js";
 import { getEventOptions, setEventOptions } from "./eventOptions.js";
+import { checkSeatPools } from "./seatPools.js";
 
 export async function getPayAtVenue(eventId: string): Promise<boolean> {
   return (await getEventOptions(eventId)).pay_at_venue;
@@ -70,6 +71,8 @@ export async function bookPayAtVenue(failedPaymentId: string): Promise<{ payment
     if (seatsLeft < toCreate.length) {
       throw new ApiError(400, seatsLeft <= 0 ? "Sorry, this event is now full." : `Only ${seatsLeft} seat${seatsLeft === 1 ? "" : "s"} left.`);
     }
+    const pool = await checkSeatPools(event.id, toCreate.map((h) => h.user_id), tx);
+    if (!pool.ok) throw new ApiError(400, pool.message ?? "Sorry, these seats are full.");
 
     // Price the seats actually booked (an attendee may have registered
     // separately in the meantime).

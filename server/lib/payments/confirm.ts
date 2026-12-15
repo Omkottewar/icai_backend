@@ -20,6 +20,7 @@ import { sendEmail } from "../email.js";
 import { notifyAsync } from "../notify.js";
 import { dispatchJobAlerts } from "../jobAlerts.js";
 import { settleVenueBookingPaidOnline, settleVenueDueInTx } from "../payAtVenue.js";
+import { checkSeatPools } from "../seatPools.js";
 
 function paiseToRupees(p: number): string {
   return (p / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -277,7 +278,9 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
       registered_count: events.registered_count,
     }).from(events).where(eq(events.id, event.id)).limit(1);
     const seatsLeft = fresh.capacity !== null ? fresh.capacity - fresh.registered_count : Infinity;
-    const willBeFull = fresh.capacity !== null && seatsLeft < toCreate.length;
+    // Also over the member / non-member limit (when the event has one) → waitlist.
+    const willBeFull = (fresh.capacity !== null && seatsLeft < toCreate.length)
+      || (toCreate.length > 0 && !(await checkSeatPools(event.id, toCreate.map((h) => h.user_id), tx)).ok);
     const regStatus: "registered" | "waitlisted" = willBeFull ? "waitlisted" : "registered";
 
     let createdRows: Array<{ id: string; user_id: string; status: string }> = [];

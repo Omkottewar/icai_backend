@@ -6,6 +6,7 @@ import { events, committees, files } from "../../schema/index.js";
 import { handleApiError, ApiError, trim } from "../lib/apiError.js";
 import { storage } from "../lib/storage.js";
 import { getEventOptionsMap, DEFAULT_EVENT_OPTIONS } from "../lib/eventOptions.js";
+import { seatPools } from "../lib/seatPools.js";
 import { getExtraSpeakersMap, type ExtraSpeaker } from "../lib/eventSpeakers.js";
 
 // Public shape of an extra speaker (no internal file id).
@@ -21,6 +22,21 @@ export const publicEventsRouter = Router();
 
 // Only what the event page needs: whether non-members may register and
 // their fee (null = same as members).
+// Seats left per group for events with separate member / non-member limits.
+async function poolsFor(ids: string[], opts: Map<string, any>) {
+  const out = new Map<string, Record<string, number | null>>();
+  for (const id of ids) {
+    const o = opts.get(id);
+    if (!o || (o.member_capacity == null && o.non_member_capacity == null)) continue;
+    const p = await seatPools(id).catch(() => null);
+    if (p) out.set(id, {
+      member_capacity: p.memberCapacity, non_member_capacity: p.nonMemberCapacity,
+      member_seats_left: p.memberLeft, non_member_seats_left: p.nonMemberLeft,
+    });
+  }
+  return out;
+}
+
 function publicOptions(o?: { allow_non_members: boolean; non_member_fee_paise: number | null }) {
   const v = o ?? DEFAULT_EVENT_OPTIONS;
   return { allow_non_members: v.allow_non_members, non_member_fee_paise: v.non_member_fee_paise };
@@ -98,11 +114,13 @@ publicEventsRouter.get("/", async (req, res, next) => {
     // Member / non-member pricing options (lib/eventOptions.ts).
     const optsById = await getEventOptionsMap(rows.map((r) => r.id)).catch(() => new Map());
     const speakersById = await getExtraSpeakersMap(rows.map((r) => r.id)).catch(() => new Map<string, ExtraSpeaker[]>());
+    const poolsById = await poolsFor(rows.map((r) => r.id), optsById).catch(() => new Map());
 
     res.json({
       rows: rows.map((r) => ({
         ...r,
         ...publicOptions(optsById.get(r.id)),
+        ...(poolsById.get(r.id) ?? {}),
         banner_url: r.banner_path ? storage().url(r.banner_path) : null,
         speaker_photo_url: r.speaker_photo_path ? storage().url(r.speaker_photo_path) : null,
         extra_speakers: publicSpeakers(speakersById.get(r.id)),
@@ -153,10 +171,12 @@ publicEventsRouter.get("/:slug", async (req, res, next) => {
 
     const opts = (await getEventOptionsMap([row.id]).catch(() => new Map())).get(row.id);
     const extra = (await getExtraSpeakersMap([row.id]).catch(() => new Map<string, ExtraSpeaker[]>())).get(row.id);
+    const pools = (await poolsFor([row.id], new Map([[row.id, opts]])).catch(() => new Map())).get(row.id);
 
     res.json({
       ...row,
       ...publicOptions(opts),
+      ...(pools ?? {}),
       banner_url: row.banner_path ? storage().url(row.banner_path) : null,
       speaker_photo_url: row.speaker_photo_path ? storage().url(row.speaker_photo_path) : null,
       extra_speakers: publicSpeakers(extra),

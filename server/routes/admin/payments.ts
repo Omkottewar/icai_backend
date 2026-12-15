@@ -20,6 +20,7 @@ import { storage } from "../../lib/storage.js";
 import { buildInitRedirect, enquireTransaction, amountMatches, paiseToRupees } from "../../lib/sabpaisa/client.js";
 import { describeSabPaisa } from "../../lib/sabpaisa/types.js";
 import { confirmPaymentAndFulfil, markPaymentFailed } from "../../lib/payments/confirm.js";
+import { checkSeatPools } from "../../lib/seatPools.js";
 import { realPayer, REAL_PAYER_P } from "../../lib/testAccounts.js";
 import { lastReconcileRun, reconcileStuckPayments } from "../../lib/paymentReconciliationCron.js";
 
@@ -266,7 +267,8 @@ paymentsAdminRouter.post("/:id/approve", async (req: AuthedRequest, res, next) =
         registered_count: events.registered_count,
       }).from(events).where(eq(events.id, event.id)).limit(1);
       const seatsLeft = fresh.capacity !== null ? fresh.capacity - fresh.registered_count : Infinity;
-      const willBeFull = fresh.capacity !== null && seatsLeft < toCreate.length;
+      const willBeFull = (fresh.capacity !== null && seatsLeft < toCreate.length)
+        || (toCreate.length > 0 && !(await checkSeatPools(event.id, toCreate.map((h) => h.user_id), tx)).ok);
       const regStatus: "registered" | "waitlisted" = willBeFull ? "waitlisted" : "registered";
 
       let createdRows: Array<{ id: string; user_id: string; status: string }> = [];

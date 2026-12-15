@@ -13,6 +13,7 @@ import { buildInitRedirect as buildSabpaisaInit, paiseToRupees as spPaiseToRupee
 import { createHmac } from "node:crypto";
 import { memberProfiles } from "../../schema/index.js";
 import { getEventOptions } from "../lib/eventOptions.js";
+import { checkSeatPools } from "../lib/seatPools.js";
 import { isNonMemberRole } from "../lib/memberStatus.js";
 import { alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
 import { activeVenueSeats, amountForSeats, createVenueOnlinePayment } from "../lib/payAtVenue.js";
@@ -408,6 +409,13 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
         ? "This event is full. Use 'Join waitlist' instead."
         : `Only ${seatsLeft} seat${seatsLeft === 1 ? '' : 's'} left — reduce the number of attendees or try 'Join waitlist'.`);
     }
+    // Separate member / non-member seat limits (when the event has them).
+    if (totalBase > 0) {
+      const pool = await checkSeatPools(event.id, seatHolderIds);
+      if (!pool.ok) {
+        return res.status(400).json({ error: pool.message, message: pool.message, code: pool.code });
+      }
+    }
 
     // Step 2: optionally sync the phone the user just entered back to their
     // profile so future registrations prefill it. Email/name we trust as-is.
@@ -437,7 +445,8 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGu
         // If full at this exact moment, register as waitlisted instead of
         // rejecting. The cancel endpoint auto-promotes the oldest waitlist
         // entry, so the user gets in if a seat opens up.
-        const wouldBeFull = fresh.capacity !== null && fresh.registered_count >= fresh.capacity;
+        const wouldBeFull = (fresh.capacity !== null && fresh.registered_count >= fresh.capacity)
+          || !(await checkSeatPools(event.id, [user.id], tx)).ok;
         const status = wouldBeFull ? "waitlisted" : "registered";
 
         const [inserted] = await tx.insert(eventRegistrations).values({
@@ -980,7 +989,7 @@ export async function performRegistrationCancellation(registrationId: string): P
 
     let promoted: { id: string; user_id: string } | null = null;
     if (wasConfirmed) {
-      const [next] = await tx
+      const candidates = await tx
         .select({ id: eventRegistrations.id, user_id: eventRegistrations.user_id })
         .from(eventRegistrations)
         .where(and(
@@ -989,7 +998,13 @@ export async function performRegistrationCancellation(registrationId: string): P
           isNull(eventRegistrations.deleted_at),
         ))
         .orderBy(eventRegistrations.registered_at)
-        .limit(1);
+        .limit(50);
+      // With separate member / non-member limits, promote the oldest person
+      // whose group has a seat free (a freed member seat goes to a member).
+      let next: { id: string; user_id: string } | undefined;
+      for (const c of candidates) {
+        if ((await checkSeatPools(event.id, [c.user_id], tx)).ok) { next = c; break; }
+      }
 
       if (next) {
         await tx.update(eventRegistrations).set({ status: "registered" }).where(eq(eventRegistrations.id, next.id));

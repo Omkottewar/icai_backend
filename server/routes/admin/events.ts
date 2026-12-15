@@ -113,7 +113,38 @@ function optionsPatch(body: any): Partial<EventOptions> {
       patch.non_member_fee_paise = n;
     }
   }
+  // Separate seat limits for members / non-members (blank = no separate limit).
+  for (const k of ["member_capacity", "non_member_capacity"] as const) {
+    if (body?.[k] === undefined) continue;
+    const v = body[k];
+    if (v === null || v === "") { patch[k] = null; continue; }
+    const n = Number(v);
+    if (!Number.isInteger(n) || n < 0) throw new ApiError(400, `${k === "member_capacity" ? "Member" : "Non-member"} seats must be a whole number, 0 or more`);
+    patch[k] = n;
+  }
   return patch;
+}
+
+// Checked BEFORE anything is saved: new member / non-member limits must
+// still fit the seats already booked.
+async function assertPoolsFit(id: string, patch: Partial<EventOptions>) {
+  if (patch.member_capacity === undefined && patch.non_member_capacity === undefined) return;
+  const o = { ...(await getEventOptions(id)), ...patch };
+  if (o.member_capacity == null || o.non_member_capacity == null) return;
+  const total = o.member_capacity + o.non_member_capacity;
+  const [ev] = await db.select({ registered_count: events.registered_count }).from(events).where(eq(events.id, id)).limit(1);
+  if (ev && ev.registered_count > total) {
+    throw new ApiError(400, `Member + non-member seats (${total}) can't be less than the seats already booked (${ev.registered_count}).`);
+  }
+}
+
+// With both member and non-member limits set, the overall capacity is
+// their sum (so "Full" and every existing capacity check stay correct).
+async function syncCapacityToPools(id: string, o: EventOptions) {
+  if (o.member_capacity == null || o.non_member_capacity == null) return null;
+  const total = o.member_capacity + o.non_member_capacity;
+  const [row] = await db.update(events).set({ capacity: total }).where(eq(events.id, id)).returning({ capacity: events.capacity });
+  return row?.capacity ?? total;
 }
 
 function pickAudience(v: unknown) {
@@ -300,7 +331,7 @@ eventsAdminRouter.get("/:id", async (req, res, next) => {
       .from(eventRegistrations)
       .where(and(eq(eventRegistrations.event_id, req.params.id), isNull(eventRegistrations.deleted_at)));
 
-    let opts: EventOptions = { pay_at_venue: false, allow_non_members: false, non_member_fee_paise: null };
+    let opts: EventOptions = { pay_at_venue: false, allow_non_members: false, non_member_fee_paise: null, member_capacity: null, non_member_capacity: null };
     try { opts = await getEventOptions(row.event.id); } catch { /* table not ready */ }
     let extraSpeakers: ExtraSpeaker[] = [];
     try { extraSpeakers = await getExtraSpeakers(row.event.id); } catch { /* table not ready */ }
@@ -314,6 +345,8 @@ eventsAdminRouter.get("/:id", async (req, res, next) => {
     res.json({
       ...row.event,
       allow_pay_at_venue: opts.pay_at_venue,
+      member_capacity: opts.member_capacity,
+      non_member_capacity: opts.non_member_capacity,
       allow_non_members: opts.allow_non_members,
       non_member_fee_paise: opts.non_member_fee_paise,
       committee_name: row.committee_name,
@@ -408,9 +441,11 @@ eventsAdminRouter.post("/", canCreateEvents, async (req: AuthedRequest, res, nex
       .returning();
 
     const created = await setEventOptions(row.id, optionsPatch(req.body));
+    const pooledCapacity = await syncCapacityToPools(row.id, created);
+    if (pooledCapacity != null) row.capacity = pooledCapacity;
     const extra_speakers = await setExtraSpeakers(row.id, extraSpeakers);
     const speaker_access = await syncSpeakerAccess(row.id, speakerSlots(row.speaker_name, mainSpeakerEmail, extraSpeakers), req.user!.id);
-    res.status(201).json({ speaker_access, ...row, allow_pay_at_venue: created.pay_at_venue, allow_non_members: created.allow_non_members, non_member_fee_paise: created.non_member_fee_paise, extra_speakers });
+    res.status(201).json({ speaker_access, ...row, allow_pay_at_venue: created.pay_at_venue, allow_non_members: created.allow_non_members, non_member_fee_paise: created.non_member_fee_paise, member_capacity: created.member_capacity, non_member_capacity: created.non_member_capacity, extra_speakers });
   } catch (err) { handleApiError(err, res, next); }
 });
 
@@ -472,15 +507,19 @@ eventsAdminRouter.patch("/:id", canEditEvents, async (req: AuthedRequest, res, n
 
     const extraSpeakers = parseExtraSpeakers(req.body.extra_speakers);
     const mainSpeakerEmail = cleanSpeakerEmail(req.body.speaker_email);
+    const optPatch = optionsPatch(req.body);
+    await assertPoolsFit(id, optPatch);
     const [row] = await db.update(events).set(patch).where(eq(events.id, id)).returning();
-    const o = await setEventOptions(id, optionsPatch(req.body));
+    const o = await setEventOptions(id, optPatch);
+    const pooledCapacity = await syncCapacityToPools(id, o);
+    if (pooledCapacity != null) row.capacity = pooledCapacity;
     const extra_speakers = extraSpeakers ? await setExtraSpeakers(id, extraSpeakers) : await getExtraSpeakers(id);
     // The event form always sends the full speaker list; other callers
     // (status changes etc.) don't, and must not touch chat access.
     const speaker_access = extraSpeakers
       ? await syncSpeakerAccess(id, speakerSlots(row.speaker_name, mainSpeakerEmail, extraSpeakers), (req as AuthedRequest).user?.id ?? null)
       : undefined;
-    res.json({ speaker_access, ...row, allow_pay_at_venue: o.pay_at_venue, allow_non_members: o.allow_non_members, non_member_fee_paise: o.non_member_fee_paise, extra_speakers });
+    res.json({ speaker_access, ...row, allow_pay_at_venue: o.pay_at_venue, allow_non_members: o.allow_non_members, non_member_fee_paise: o.non_member_fee_paise, member_capacity: o.member_capacity, non_member_capacity: o.non_member_capacity, extra_speakers });
   } catch (err) { handleApiError(err, res, next); }
 });
 
