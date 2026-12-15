@@ -9,6 +9,7 @@ import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
 import { buildCsv, sendCsv } from "../../lib/csv.js";
 import { sendReport } from "../../lib/reportsXlsx.js";
 import { notTestUser } from "../../lib/testAccounts.js";
+import { ensureEventOptionsTable } from "../../lib/eventOptions.js";
 
 export const registrationsAdminRouter = Router();
 
@@ -417,6 +418,216 @@ const PAYMENT_LABEL: Record<string, string> = {
   paid_online: "Paid online", venue_due: "Pay at venue - due", venue_collected: "Collected at venue",
   verifying: "Verification pending", refunded: "Refunded", free: "Free", no_record: "No payment record", unpaid: "Not paid",
 };
+
+// ─── GET /api/admin/registrations/events-report.xlsx?from=&to= ───────────
+// One row per event: seats, who registered (members / students / others),
+// attendance, fees, and money (online, at venue, still due, GST, refunds).
+// Test accounts are left out. from/to filter on the event start date.
+registrationsAdminRouter.get("/events-report.xlsx", async (req, res, next) => {
+  try {
+    await ensureEventOptionsTable();
+    const from = trim(req.query.from);
+    const to   = trim(req.query.to);
+    const fromSql = from ? sql`AND e.starts_at >= ${new Date(from)}` : sql``;
+    const toSql   = to   ? sql`AND e.starts_at < ${new Date(new Date(to).getTime() + 86_400_000)}` : sql``;
+
+    const rows = (await db.execute(sql`
+      WITH regs AS (
+        SELECT r.event_id, r.status, r.payment_id,
+               p.provider, p.status AS pstatus, p.amount_paise AS pamount,
+               CASE
+                 WHEN EXISTS (SELECT 1 FROM member_profiles mp WHERE mp.user_id = r.user_id AND mp.deleted_at IS NULL) THEN 'member'
+                 WHEN u.primary_role = 'student'
+                   OR EXISTS (SELECT 1 FROM student_profiles sp WHERE sp.user_id = r.user_id AND sp.deleted_at IS NULL) THEN 'student'
+                 ELSE 'other' END AS cat
+        FROM event_registrations r
+        JOIN users u ON u.id = r.user_id
+        LEFT JOIN payments p ON p.id = r.payment_id
+        WHERE r.deleted_at IS NULL AND NOT COALESCE(u.is_test, false)
+      ),
+      rc AS (
+        SELECT event_id,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show'))                       AS booked,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND cat = 'member')     AS members,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND cat = 'student')    AS students,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND cat = 'other')      AS others,
+          count(*) FILTER (WHERE status = 'attended')    AS attended,
+          count(*) FILTER (WHERE status = 'no_show')     AS no_show,
+          count(*) FILTER (WHERE status = 'waitlisted')  AS waitlisted,
+          count(*) FILTER (WHERE status = 'cancelled')   AS cancelled,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND provider IS DISTINCT FROM 'pay_at_venue'
+                             AND pstatus IN ('success','refunded','partially_refunded') AND pamount > 0)         AS seats_online,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND provider = 'pay_at_venue' AND pstatus = 'success') AS seats_venue_paid,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND provider = 'pay_at_venue' AND pstatus = 'pending') AS seats_venue_due,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND (payment_id IS NULL OR pamount = 0))          AS seats_free,
+          count(*) FILTER (WHERE status IN ('registered','attended','no_show') AND pstatus = 'pending_verification')            AS seats_verifying
+        FROM regs GROUP BY event_id
+      ),
+      pay AS (
+        SELECT p.ref_id AS event_id, p.id, p.provider, p.status, p.amount_paise,
+               COALESCE(NULLIF(p.metadata->>'gst_paise','')::numeric::bigint,
+                        CASE WHEN e.gst_applicable AND e.gst_percent > 0
+                             THEN p.amount_paise - round(p.amount_paise * 100.0 / (100 + e.gst_percent))
+                             ELSE 0 END) AS gst_paise,
+               COALESCE((SELECT sum(rf.amount_paise) FROM payment_refunds rf
+                         WHERE rf.payment_id = p.id AND rf.status IN ('approved','processed')), 0) AS refunded_paise
+        FROM payments p
+        JOIN events e ON e.id = p.ref_id
+        WHERE p.ref_type = 'event' AND p.purpose = 'event_registration'
+          AND NOT EXISTS (SELECT 1 FROM users tu WHERE tu.id = p.payer_user_id AND tu.is_test)
+      ),
+      pm AS (
+        SELECT event_id,
+          count(*)          FILTER (WHERE provider <> 'pay_at_venue' AND status IN ('success','refunded','partially_refunded')) AS online_bookings,
+          sum(amount_paise) FILTER (WHERE provider <> 'pay_at_venue' AND status IN ('success','refunded','partially_refunded')) AS online_paise,
+          sum(amount_paise) FILTER (WHERE provider =  'pay_at_venue' AND status = 'success')  AS venue_paise,
+          sum(amount_paise) FILTER (WHERE provider =  'pay_at_venue' AND status = 'pending')  AS due_paise,
+          sum(gst_paise)    FILTER (WHERE status IN ('success','refunded','partially_refunded')) AS gst_paise,
+          sum(refunded_paise) AS refunded_paise,
+          count(*)          FILTER (WHERE provider <> 'pay_at_venue' AND status = 'failed') AS failed_attempts
+        FROM pay GROUP BY event_id
+      )
+      SELECT e.id, e.title, e.starts_at, e.ends_at, e.status::text AS status, e.mode::text AS mode, e.venue,
+             e.audience::text AS audience, c.name AS committee, e.cpe_hours::float AS cpe_hours, e.capacity,
+             e.fee_paise, e.gst_applicable, e.gst_percent::float AS gst_percent,
+             o.allow_non_members, o.pay_at_venue, o.non_member_fee_paise,
+             COALESCE(rc.booked,0)::int AS booked, COALESCE(rc.members,0)::int AS members,
+             COALESCE(rc.students,0)::int AS students, COALESCE(rc.others,0)::int AS others,
+             COALESCE(rc.attended,0)::int AS attended, COALESCE(rc.no_show,0)::int AS no_show,
+             COALESCE(rc.waitlisted,0)::int AS waitlisted, COALESCE(rc.cancelled,0)::int AS cancelled,
+             COALESCE(rc.seats_online,0)::int AS seats_online, COALESCE(rc.seats_venue_paid,0)::int AS seats_venue_paid,
+             COALESCE(rc.seats_venue_due,0)::int AS seats_venue_due, COALESCE(rc.seats_free,0)::int AS seats_free,
+             COALESCE(rc.seats_verifying,0)::int AS seats_verifying,
+             COALESCE(pm.online_bookings,0)::int AS online_bookings, COALESCE(pm.failed_attempts,0)::int AS failed_attempts,
+             COALESCE(pm.online_paise,0)::bigint AS online_paise, COALESCE(pm.venue_paise,0)::bigint AS venue_paise,
+             COALESCE(pm.due_paise,0)::bigint AS due_paise, COALESCE(pm.gst_paise,0)::bigint AS gst_paise,
+             COALESCE(pm.refunded_paise,0)::bigint AS refunded_paise
+      FROM events e
+      LEFT JOIN committees c ON c.id = e.committee_id
+      LEFT JOIN event_payment_options o ON o.event_id = e.id
+      LEFT JOIN rc ON rc.event_id = e.id
+      LEFT JOIN pm ON pm.event_id = e.id
+      WHERE e.deleted_at IS NULL ${fromSql} ${toSql}
+      ORDER BY e.starts_at DESC`)) as unknown as Array<Record<string, any>>;
+
+    const label = (m: string | null) => ({ in_person: "In person", online: "Online", hybrid: "Hybrid" } as Record<string, string>)[m ?? ""] ?? (m ?? "");
+    const aud = (a: string | null) => ({ members: "Members", students: "Students", all: "Everyone" } as Record<string, string>)[a ?? ""] ?? (a ?? "");
+    const st  = (s: string | null) => (s ? s.charAt(0).toUpperCase() + s.slice(1).replace(/_/g, " ") : "");
+
+    const out = rows.map((r) => {
+      const n = (v: unknown) => Number(v ?? 0);
+      const gstPct = r.gst_applicable ? n(r.gst_percent) : 0;
+      const withGst = (paise: number) => Math.round(paise * (1 + gstPct / 100));
+      const nmFee = r.allow_non_members ? (r.non_member_fee_paise ?? r.fee_paise) : null;
+      const collected = n(r.online_paise) + n(r.venue_paise);
+      const gst = n(r.gst_paise);
+      const capacity = r.capacity == null ? null : n(r.capacity);
+      const booked = n(r.booked);
+      return {
+        title: r.title,
+        starts_at: r.starts_at,
+        status: st(r.status),
+        committee: r.committee ?? "",
+        mode: label(r.mode),
+        venue: r.venue ?? "",
+        audience: aud(r.audience),
+        cpe_hours: n(r.cpe_hours),
+        capacity,
+        booked,
+        seats_left: capacity == null ? null : Math.max(0, capacity - booked),
+        fill: capacity ? booked / capacity : null,
+        members: n(r.members),
+        students: n(r.students),
+        others: n(r.others),
+        attended: n(r.attended),
+        no_show: n(r.no_show),
+        attendance: booked ? n(r.attended) / booked : null,
+        waitlisted: n(r.waitlisted),
+        cancelled: n(r.cancelled),
+        fee_paise: n(r.fee_paise),
+        gst_pct: r.gst_applicable ? `${gstPct}%` : "No GST",
+        fee_with_gst: withGst(n(r.fee_paise)),
+        nm_fee: nmFee == null ? null : n(nmFee),
+        nm_fee_with_gst: nmFee == null ? null : withGst(n(nmFee)),
+        non_members_allowed: r.allow_non_members ? "Yes" : "No",
+        pay_at_venue: r.pay_at_venue ? "Yes" : "No",
+        seats_online: n(r.seats_online),
+        seats_venue_paid: n(r.seats_venue_paid),
+        seats_venue_due: n(r.seats_venue_due),
+        seats_verifying: n(r.seats_verifying),
+        seats_free: n(r.seats_free),
+        online_bookings: n(r.online_bookings),
+        failed_attempts: n(r.failed_attempts),
+        online_paise: n(r.online_paise),
+        venue_paise: n(r.venue_paise),
+        collected_paise: collected,
+        taxable_paise: collected - gst,
+        gst_paise: gst,
+        cgst_paise: Math.round(gst / 2),
+        sgst_paise: gst - Math.round(gst / 2),
+        refunded_paise: n(r.refunded_paise),
+        net_paise: collected - n(r.refunded_paise),
+        due_paise: n(r.due_paise),
+      };
+    });
+
+    const sub = [from && `From ${from}`, to && `to ${to}`].filter(Boolean).join(" ") || "All events";
+    await sendReport(res, {
+      filename: `events-report-${new Date().toISOString().slice(0, 10)}`,
+      title: "Events report — registrations, attendance & collections",
+      subtitle: `${sub} · test accounts excluded · amounts include GST unless marked "taxable"`,
+      sheetName: "Events",
+      showTotals: true,
+      columns: [
+        { header: "Event",                 key: "title",            kind: "text", width: 44 },
+        { header: "Date & time",           key: "starts_at",        kind: "datetime" },
+        { header: "Status",                key: "status",           kind: "text", width: 12 },
+        { header: "Committee",             key: "committee",        kind: "text", width: 30 },
+        { header: "Mode",                  key: "mode",             kind: "text", width: 11 },
+        { header: "Venue",                 key: "venue",            kind: "text", width: 26 },
+        { header: "Open to",               key: "audience",         kind: "text", width: 11 },
+        { header: "CPE hrs",               key: "cpe_hours",        kind: "number", width: 9, skipTotal: true },
+        { header: "Capacity",              key: "capacity",         kind: "number", width: 10 },
+        { header: "Seats booked",          key: "booked",           kind: "number", width: 11 },
+        { header: "Seats left",            key: "seats_left",       kind: "number", width: 10 },
+        { header: "Fill %",                key: "fill",             kind: "percent", width: 9 },
+        { header: "Members",               key: "members",          kind: "number", width: 10 },
+        { header: "Students",              key: "students",         kind: "number", width: 10 },
+        { header: "Non-members",           key: "others",           kind: "number", width: 12 },
+        { header: "Attended",              key: "attended",         kind: "number", width: 10 },
+        { header: "No-show",               key: "no_show",          kind: "number", width: 9 },
+        { header: "Attendance %",          key: "attendance",       kind: "percent", width: 12 },
+        { header: "Waitlisted",            key: "waitlisted",       kind: "number", width: 10 },
+        { header: "Cancelled",             key: "cancelled",        kind: "number", width: 10 },
+        { header: "Member fee (excl GST)", key: "fee_paise",        kind: "currency", skipTotal: true },
+        { header: "GST rate",              key: "gst_pct",          kind: "text", width: 9 },
+        { header: "Member fee (incl GST)", key: "fee_with_gst",     kind: "currency", skipTotal: true },
+        { header: "Non-members allowed",   key: "non_members_allowed", kind: "text", width: 11 },
+        { header: "Non-member fee (excl GST)", key: "nm_fee",       kind: "currency", skipTotal: true },
+        { header: "Non-member fee (incl GST)", key: "nm_fee_with_gst", kind: "currency", skipTotal: true },
+        { header: "Pay at venue allowed",  key: "pay_at_venue",     kind: "text", width: 11 },
+        { header: "Seats paid online",     key: "seats_online",     kind: "number", width: 11 },
+        { header: "Seats paid at venue",   key: "seats_venue_paid", kind: "number", width: 11 },
+        { header: "Seats venue due",       key: "seats_venue_due",  kind: "number", width: 11 },
+        { header: "Seats UPI verifying",   key: "seats_verifying",  kind: "number", width: 11 },
+        { header: "Free seats",            key: "seats_free",       kind: "number", width: 9 },
+        { header: "Online bookings",       key: "online_bookings",  kind: "number", width: 11 },
+        { header: "Failed payment attempts", key: "failed_attempts", kind: "number", width: 12 },
+        { header: "Collected online",      key: "online_paise",     kind: "currency" },
+        { header: "Collected at venue",    key: "venue_paise",      kind: "currency" },
+        { header: "Total collected",       key: "collected_paise",  kind: "currency" },
+        { header: "Taxable value",         key: "taxable_paise",    kind: "currency" },
+        { header: "GST",                   key: "gst_paise",        kind: "currency" },
+        { header: "CGST (9%)",             key: "cgst_paise",       kind: "currency" },
+        { header: "SGST (9%)",             key: "sgst_paise",       kind: "currency" },
+        { header: "Refunded",              key: "refunded_paise",   kind: "currency" },
+        { header: "Net collected",         key: "net_paise",        kind: "currency" },
+        { header: "Still due at venue",    key: "due_paise",        kind: "currency" },
+      ],
+      rows: out,
+    });
+  } catch (err) { handleApiError(err, res, next); }
+});
 
 // ─── GET /api/admin/registrations/_summary?event_id= ─────────────────────
 // Event-day numbers for the desk: registered / attended, and money —

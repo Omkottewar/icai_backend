@@ -120,6 +120,8 @@ async function call(cfg: V2Config, method: "GET" | "POST", path: string, payload
   const headers: Record<string, string> = {
     "X-Api-Key": cfg.apiKey,
     "Accept": "application/json",
+    // SabPaisa's Cloudflare blocks requests with no User-Agent (same header as client.ts).
+    "User-Agent": "Mozilla/5.0 (compatible; ICAI-Nagpur-Portal/1.0; +https://nagpur.icai.org)",
     ...extraHeaders,
   };
   let body = "";
