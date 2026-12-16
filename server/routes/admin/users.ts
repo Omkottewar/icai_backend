@@ -11,7 +11,7 @@ import { buildCsv, sendCsv } from "../../lib/csv.js";
 import { notTestUser } from "../../lib/testAccounts.js";
 import { loginInviteSummary, listAccountsWithoutLogin, sendLoginInviteBatch } from "../../lib/loginInvite.js";
 import { sendReport } from "../../lib/reportsXlsx.js";
-import { issueTempLoginBatch, tempLoginSummary } from "../../lib/tempLogins.js";
+import { issueTempLoginBatch, issueTempLoginsFor, listTempLoginAccounts, tempLoginSummary } from "../../lib/tempLogins.js";
 
 export const usersAdminRouter = Router();
 
@@ -58,9 +58,21 @@ usersAdminRouter.get("/temp-logins", async (_req, res, next) => {
   try { res.json(await tempLoginSummary()); } catch (err) { handleApiError(err, res, next); }
 });
 
+usersAdminRouter.get("/temp-logins/accounts", async (_req, res, next) => {
+  try { res.json({ rows: await listTempLoginAccounts() }); } catch (err) { handleApiError(err, res, next); }
+});
+
 usersAdminRouter.post("/temp-logins/send", async (req: AuthedRequest, res, next) => {
   try {
     if (req.body?.confirm !== true) throw new ApiError(400, "Confirm before sending.");
+    // Chosen accounts (checkboxes / row buttons on the Users page).
+    if (Array.isArray(req.body?.user_ids)) {
+      const ids = req.body.user_ids.map((x: unknown) => String(x)).filter((x: string) => /^[0-9a-f-]{36}$/i.test(x));
+      if (ids.length === 0) throw new ApiError(400, "Pick at least one account.");
+      if (ids.length > 50) throw new ApiError(400, "Send to at most 50 at a time.");
+      const results = await issueTempLoginsFor(req.user!.id, ids);
+      return res.json({ results, summary: await tempLoginSummary() });
+    }
     const email = trim(req.body?.email);
     const results = await issueTempLoginBatch(req.user!.id, {
       limit: Number(req.body?.limit) || 20,

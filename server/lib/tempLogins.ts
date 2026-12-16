@@ -178,3 +178,30 @@ export async function completeTempLogin(userId: string, newPassword: string): Pr
   await setDbUserPassword(row.auth0_user_id, newPassword);
   await db.execute(sql`UPDATE temp_logins SET changed_at = now() WHERE user_id = ${userId}::uuid`);
 }
+
+/** Accounts without a login, plus everyone already sent a temporary password. */
+export async function listTempLoginAccounts() {
+  await Promise.all([ensureTempLoginsTable(), ensureTestAccountsColumn()]);
+  return db.execute(sql`
+    SELECT u.id, u.name, u.email, u.phone, u.primary_role::text AS primary_role, u.created_at,
+           mp.mrn,
+           t.issued_at, t.email_status, t.email_error, t.changed_at,
+           CASE WHEN t.changed_at IS NOT NULL THEN 'password_set'
+                WHEN t.email_status = 'sent' THEN 'sent'
+                WHEN t.email_status = 'failed' THEN 'failed'
+                WHEN t.user_id IS NOT NULL THEN 'pending'
+                ELSE 'not_sent' END AS state
+    FROM users u
+    LEFT JOIN temp_logins t ON t.user_id = u.id
+    LEFT JOIN member_profiles mp ON mp.user_id = u.id AND mp.deleted_at IS NULL
+    WHERE (${ELIGIBLE}) OR t.user_id IS NOT NULL
+    ORDER BY (t.user_id IS NULL) DESC, u.name
+    LIMIT 2000`);
+}
+
+/** Send (or re-send) to the chosen accounts. */
+export async function issueTempLoginsFor(issuedBy: string, userIds: string[]): Promise<IssueResult[]> {
+  const out: IssueResult[] = [];
+  for (const id of userIds.slice(0, 50)) out.push(await issueTempLogin(id, issuedBy, { resend: true }));
+  return out;
+}
