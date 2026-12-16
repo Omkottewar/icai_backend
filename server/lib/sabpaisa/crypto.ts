@@ -4,7 +4,10 @@
 //    string (the keys SabPaisa issued to NBWRI; this is what worked before
 //    the Razorpay switch).
 //      • checkout encData : base64(ciphertext) + ":" + base64(random IV)
-//      • API calls        : UPPERCASE hex, IV = SABPAISA_AUTH_IV (static)
+//      • API calls        : same as checkout (base64 ciphertext ":" base64
+//                           random IV). SabPaisa's enquiry API now rejects
+//                           anything else: "PHP7 ciphertext must be of form
+//                           <base64ct>:<base64iv>" (was UPPERCASE hex, static IV).
 //      • responses        : either of the above, or base64 with the static IV
 //
 // 2. AES256HMACSHA384HEX — SabPaisa's current docs, used when
@@ -27,10 +30,8 @@ export function schemeFor(authKey: string): SabPaisaScheme {
 export function sabpaisaEncrypt(plaintext: string, authKey: string, authIv: string, purpose: EncryptPurpose = "checkout"): string {
   if (schemeFor(authKey) === "legacy-aes128") {
     const key = Buffer.from(authKey.trim(), "utf8");
-    if (purpose === "api") {
-      const c = createCipheriv("aes-128-cbc", key, staticIv(authIv));
-      return Buffer.concat([c.update(plaintext, "utf8"), c.final()]).toString("hex").toUpperCase();
-    }
+    // Checkout and API calls use the same format now (see header).
+    void purpose;
     const iv = randomBytes(16);
     const c = createCipheriv("aes-128-cbc", key, iv);
     const ct = Buffer.concat([c.update(plaintext, "utf8"), c.final()]);
