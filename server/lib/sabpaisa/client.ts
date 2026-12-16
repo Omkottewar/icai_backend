@@ -110,6 +110,9 @@ export async function enquireTransaction(clientTxnId: string): Promise<{ outcome
   if ((res.status === 403 || res.status === 401) && /^\s*<(!doctype|html|!--)/i.test(text)) {
     throw new SabPaisaBlockedError(res.status);
   }
+  // SabPaisa answers 400 "Please enter correct clientTxnId !!" for a
+  // transaction it has never seen (member left before reaching its page).
+  if (res.status === 400 && /correct\s+clientTxnId/i.test(text)) return { outcome: "not_found", response: null };
   if (!res.ok) throw new Error(`SabPaisa enquiry HTTP ${res.status}: ${text.replace(/\s+/g, " ").slice(0, 200)}`);
 
   let json: { statusResponseData?: string; data?: { statusResponseData?: string } } = {};
