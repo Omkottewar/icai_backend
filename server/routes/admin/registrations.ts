@@ -428,8 +428,8 @@ registrationsAdminRouter.get("/events-report.xlsx", async (req, res, next) => {
     await ensureEventOptionsTable();
     const from = trim(req.query.from);
     const to   = trim(req.query.to);
-    const fromSql = from ? sql`AND e.starts_at >= ${new Date(from)}` : sql``;
-    const toSql   = to   ? sql`AND e.starts_at < ${new Date(new Date(to).getTime() + 86_400_000)}` : sql``;
+    const fromSql = from ? sql`AND e.starts_at >= ${new Date(from).toISOString()}::timestamptz` : sql``;
+    const toSql   = to   ? sql`AND e.starts_at < ${new Date(new Date(to).getTime() + 86_400_000).toISOString()}::timestamptz` : sql``;
 
     const rows = (await db.execute(sql`
       WITH regs AS (

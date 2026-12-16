@@ -1,4 +1,5 @@
-// Email transport. Uses the Resend HTTP API (https://resend.com).
+// Email transport. Order: Resend → Brevo → Amazon SES (each only if configured).
+// Uses the Resend HTTP API (https://resend.com) first.
 // The verified sending domain for this tenant is icainagpur.in — set in the
 // Resend dashboard alongside the SPF/DKIM/DMARC DNS records on Hostinger.
 //
@@ -30,7 +31,7 @@ function nextUtcMidnight(): number {
 }
 
 function isQuotaError(msg: string): boolean {
-  return /quota|daily_quota|rate.?limit|too many/i.test(msg);
+  return /quota|daily_quota|rate.?limit|too many|sending limit|limit exceeded|not enough credits|out of credits/i.test(msg);
 }
 
 function parseFrom(from: string): { name?: string; email: string } {
@@ -56,6 +57,43 @@ async function sendViaBrevo(from: string, input: { to: string; subject: string; 
     return { status: "sent", messageId: j?.messageId ? `brevo:${j.messageId}` : "brevo" };
   } catch (err) {
     return { status: "failed", error: `brevo: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+// ── Third provider: Amazon SES (SMTP) ─────────────────────────────────
+// Used when Resend and Brevo both refuse (quota or error). Pay-per-use:
+// about $0.10 per 1,000 emails, no daily cap once SES production access
+// is granted. Uses SES SMTP credentials (SES console → SMTP settings →
+// "Create SMTP credentials"), not the AWS access keys.
+//   SES_SMTP_USER, SES_SMTP_PASS   — the SMTP credentials
+//   SES_REGION                     — default ap-south-1 (Mumbai)
+// The domain in EMAIL_FROM must be verified in SES (DKIM records).
+let brevoQuotaHitUntil = 0;
+let sesTransport: any = null;
+
+function sesConfigured(): boolean {
+  return Boolean(process.env.SES_SMTP_USER && process.env.SES_SMTP_PASS);
+}
+
+async function sendViaSes(from: string, input: { to: string; subject: string; text: string; html: string }): Promise<SendEmailResult> {
+  try {
+    if (!sesTransport) {
+      const nodemailer = (await import("nodemailer")).default;
+      const region = (process.env.SES_REGION || "ap-south-1").trim();
+      sesTransport = nodemailer.createTransport({
+        host: (process.env.SES_SMTP_HOST || `email-smtp.${region}.amazonaws.com`).trim(),
+        port: Number(process.env.SES_SMTP_PORT) || 587,
+        secure: false,          // STARTTLS
+        requireTLS: true,
+        auth: { user: process.env.SES_SMTP_USER!, pass: process.env.SES_SMTP_PASS! },
+        connectionTimeout: 15_000,
+        socketTimeout: 20_000,
+      });
+    }
+    const info = await sesTransport.sendMail({ from, to: input.to, subject: input.subject, text: input.text, html: input.html });
+    return { status: "sent", messageId: info?.messageId ? `ses:${info.messageId}` : "ses" };
+  } catch (err) {
+    return { status: "failed", error: `ses: ${err instanceof Error ? err.message : String(err)}` };
   }
 }
 
@@ -150,9 +188,10 @@ export async function sendEmail(input: SendEmailInput): Promise<SendEmailResult>
 
   const client = await getClient();
   const brevoOn = Boolean(process.env.BREVO_API_KEY);
-  if (!client && brevoOn) {
-    return sendViaBrevo(from, { to: input.to, subject: input.subject, text: input.body,
-      html: input.html ?? renderEmailHtml({ subject: input.subject, body: input.body }) });
+  const sesOn = sesConfigured();
+  if (!client && (brevoOn || sesOn)) {
+    const html0 = input.html ?? renderEmailHtml({ subject: input.subject, body: input.body });
+    return sendBackups(from, { to: input.to, subject: input.subject, text: input.body, html: html0 }, brevoOn, sesOn, null);
   }
   if (!client) {
     if (process.env.NODE_ENV === "production") {
@@ -171,10 +210,11 @@ export async function sendEmail(input: SendEmailInput): Promise<SendEmailResult>
   const html = input.html
     ?? renderEmailHtml({ subject: input.subject, body: input.body });
 
-  const backup = () => sendViaBrevo(from, { to: input.to, subject: input.subject, text: input.body, html });
+  const backup = (prev: SendEmailResult | null) =>
+    sendBackups(from, { to: input.to, subject: input.subject, text: input.body, html }, brevoOn, sesOn, prev);
 
-  // Resend's daily limit already hit today → go straight to the backup.
-  if (brevoOn && Date.now() < resendQuotaHitUntil) return backup();
+  // Resend's daily limit already hit today → go straight to the backups.
+  if ((brevoOn || sesOn) && Date.now() < resendQuotaHitUntil) return backup(null);
 
   let result: SendEmailResult;
   try {
@@ -198,11 +238,41 @@ export async function sendEmail(input: SendEmailInput): Promise<SendEmailResult>
   if (isQuotaError(result.error)) {
     if (Date.now() >= resendQuotaHitUntil) {
       // eslint-disable-next-line no-console
-      console.warn(`[email] Resend daily limit reached — ${brevoOn ? "using Brevo until 5:30 AM IST" : "no BREVO_API_KEY set, emails will fail until 5:30 AM IST"}`);
+      console.warn(`[email] Resend daily limit reached — ${brevoOn || sesOn ? "using the backup providers until 5:30 AM IST" : "no backup provider set, emails will fail until 5:30 AM IST"}`);
     }
     resendQuotaHitUntil = nextUtcMidnight();
   }
-  if (!brevoOn) return result;
-  const b = await backup();
-  return b.status === "sent" ? b : { status: "failed", error: `${result.error} | ${"error" in b ? b.error : ""}` };
+  if (!brevoOn && !sesOn) return result;
+  return backup(result);
+}
+
+// Brevo first, then Amazon SES. A Brevo daily-limit refusal skips Brevo
+// until midnight UTC (5:30 AM IST), like Resend.
+async function sendBackups(
+  from: string,
+  msg: { to: string; subject: string; text: string; html: string },
+  brevoOn: boolean, sesOn: boolean,
+  prev: SendEmailResult | null,
+): Promise<SendEmailResult> {
+  const errors: string[] = prev && prev.status === "failed" ? [prev.error] : [];
+  if (brevoOn && Date.now() >= brevoQuotaHitUntil) {
+    const b = await sendViaBrevo(from, msg);
+    if (b.status === "sent") return b;
+    if (b.status === "failed") {
+      errors.push(b.error);
+      if (isQuotaError(b.error)) {
+        if (Date.now() >= brevoQuotaHitUntil) {
+          // eslint-disable-next-line no-console
+          console.warn(`[email] Brevo daily limit reached — ${sesOn ? "using Amazon SES until 5:30 AM IST" : "no SES set up"}`);
+        }
+        brevoQuotaHitUntil = nextUtcMidnight();
+      }
+    }
+  }
+  if (sesOn) {
+    const s = await sendViaSes(from, msg);
+    if (s.status === "sent") return s;
+    if (s.status === "failed") errors.push(s.error);
+  }
+  return { status: "failed", error: errors.join(" | ") || "no email provider available" };
 }

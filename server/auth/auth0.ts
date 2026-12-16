@@ -209,6 +209,62 @@ export async function resendVerificationEmail(email: string): Promise<number> {
   return sent;
 }
 
+// ── Management API: logins created by the branch (temporary passwords) ──
+// Needs the Management API scopes read:users, create:users, update:users.
+
+async function mgmt(method: string, path: string, body?: unknown): Promise<any> {
+  const token = await getManagementToken();
+  const r = await fetch(`https://${domain()}/api/v2${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Auth0Error(r.status, j.errorCode ?? j.error, j.message ?? j.error_description);
+  return j;
+}
+
+/** The email/password (database) user for this email, if any. Returns its user_id. */
+export async function findDbUserId(email: string): Promise<string | null> {
+  const list = await mgmt("GET", `/users-by-email?email=${encodeURIComponent(email.toLowerCase())}`);
+  for (const u of Array.isArray(list) ? list : []) {
+    const ident = (u.identities ?? []).find((i: any) => i.provider === "auth0" && i.connection === dbConnection());
+    if (ident) return String(u.user_id);
+  }
+  return null;
+}
+
+/** Set a database user's password (and mark the email verified). */
+export async function setDbUserPassword(userId: string, password: string): Promise<void> {
+  await mgmt("PATCH", `/users/${encodeURIComponent(userId)}`, { password, connection: dbConnection() });
+  await mgmt("PATCH", `/users/${encodeURIComponent(userId)}`, { email_verified: true });
+}
+
+/**
+ * Create an email/password login with this password, already verified (no
+ * verification email). If the email already has one, its password is set
+ * instead. Returns the Auth0 user_id ("auth0|…").
+ */
+export async function createOrResetDbUser(args: { email: string; password: string; name?: string }): Promise<string> {
+  try {
+    const u = await mgmt("POST", "/users", {
+      connection: dbConnection(),
+      email: args.email.toLowerCase(),
+      password: args.password,
+      name: args.name || undefined,
+      email_verified: true,
+      verify_email: false,
+    });
+    return String(u.user_id);
+  } catch (e) {
+    if (!(e instanceof Auth0Error) || e.status !== 409) throw e;
+    const id = await findDbUserId(args.email);
+    if (!id) throw e;
+    await setDbUserPassword(id, args.password);
+    return id;
+  }
+}
+
 /** Resolve the access token to a user profile (sub, email, email_verified, name, picture). */
 export async function fetchUserInfo(accessToken: string): Promise<{
   sub: string;

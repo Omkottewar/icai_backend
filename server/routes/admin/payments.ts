@@ -21,6 +21,8 @@ import { buildInitRedirect, enquireTransaction, amountMatches, paiseToRupees } f
 import { describeSabPaisa } from "../../lib/sabpaisa/types.js";
 import { confirmPaymentAndFulfil, markPaymentFailed } from "../../lib/payments/confirm.js";
 import { checkSeatPools } from "../../lib/seatPools.js";
+import { ensureReceiptNumbers, financialYear, ledgerFor, receivedPaymentIds } from "../../lib/paymentLedger.js";
+import { sendReport } from "../../lib/reportsXlsx.js";
 import { realPayer, REAL_PAYER_P } from "../../lib/testAccounts.js";
 import { lastReconcileRun, reconcileStuckPayments } from "../../lib/paymentReconciliationCron.js";
 
@@ -66,6 +68,9 @@ paymentsAdminRouter.get("/", async (req, res, next) => {
     )`);
     const where = conds.length ? and(...conds) : undefined;
 
+    // Receipt numbers for any newly received payments (cheap when none).
+    await ensureReceiptNumbers().catch((e) => console.error("[payments] receipt numbers:", e instanceof Error ? e.message : e));
+
     const rows = await db
       .select({
         id: payments.id,
@@ -108,7 +113,10 @@ paymentsAdminRouter.get("/", async (req, res, next) => {
       .from(payments)
       .where(where);
 
-    res.json({ rows, total, page, pageSize });
+    // Accounting details for the accountant (Tally): receipt no., GST split,
+    // event, seats, payer MRN / GSTIN, mode and references, narration.
+    const ledger = await ledgerFor(rows.map((r) => r.id)).catch(() => new Map());
+    res.json({ rows: rows.map((r) => ({ ...r, ledger: ledger.get(r.id) ?? null })), total, page, pageSize });
   } catch (err) { handleApiError(err, res, next); }
 });
 
@@ -412,6 +420,92 @@ paymentsAdminRouter.post("/reconcile", async (_req, res, next) => {
 
 // ─── GET /api/admin/payments/:id ──────────────────────────────────────────
 // Detail view with refund history.
+// ─── GET /api/admin/payments/tally.xlsx?from=YYYY-MM-DD&to=YYYY-MM-DD ─────
+// Received payments in receipt order, one row per receipt, with the columns
+// the accountant needs for Tally receipt vouchers. Default: this financial year.
+paymentsAdminRouter.get("/tally.xlsx", async (req, res, next) => {
+  try {
+    const now = new Date();
+    const fy = financialYear(now);
+    const fyStart = new Date(`${fy.slice(0, 4)}-04-01T00:00:00+05:30`);
+    const fromQ = trim(req.query.from);
+    const toQ = trim(req.query.to);
+    const from = fromQ ? new Date(`${fromQ}T00:00:00+05:30`) : fyStart;
+    const to = toQ ? new Date(new Date(`${toQ}T00:00:00+05:30`).getTime() + 86_400_000) : new Date(now.getTime() + 86_400_000);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) throw new ApiError(400, "Dates must be YYYY-MM-DD");
+
+    const ids = await receivedPaymentIds(from, to);
+    const info = await ledgerFor(ids);
+    const [statuses] = [await db.select({ id: payments.id, status: payments.status }).from(payments)
+      .where(ids.length ? inArray(payments.id, ids) : sql`false`)];
+    const statusOf = new Map(statuses.map((s) => [s.id, s.status]));
+    const STATUS_LABEL: Record<string, string> = { success: "Received", refunded: "Refunded", partially_refunded: "Part refunded" };
+
+    const rows = ids.map((id) => {
+      const l = info.get(id)!;
+      return {
+        receipt_no: l.receipt_no, paid_at: l.paid_at, voucher: "Receipt",
+        party: l.payer_name, mrn: l.mrn, gstin: l.gstin, firm: l.firm_name, pos: l.place_of_supply,
+        particulars: l.purpose_label, event: l.event_title, event_date: l.event_date, committee: l.committee,
+        seats: l.seats, attendees: l.attendees.join(", "),
+        taxable: l.taxable_paise, gst_rate: l.gst_rate ? l.gst_rate / 100 : null,
+        cgst: l.cgst_paise, sgst: l.sgst_paise, igst: l.igst_paise, total: l.total_paise,
+        refunded: l.refunded_paise, net: l.total_paise - l.refunded_paise,
+        received_in: l.received_in, mode: l.mode, bank: l.bank_name,
+        gateway_txn: l.gateway_txn_id, bank_ref: l.bank_ref, our_txn: l.our_txn_id,
+        email: l.payer_email, phone: l.payer_phone,
+        status: STATUS_LABEL[String(statusOf.get(id))] ?? String(statusOf.get(id) ?? ""),
+        narration: l.narration, payment_id: id,
+      };
+    });
+
+    const label = (d: Date) => new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric" }).format(d);
+    await sendReport(res, {
+      filename: `tally-receipts-${fromQ || fy.slice(0, 4) + "-04-01"}-to-${toQ || now.toISOString().slice(0, 10)}`,
+      title: "Receipts for Tally — ICAI Nagpur Branch",
+      subtitle: `${label(from)} to ${label(new Date(to.getTime() - 1))} · received payments only · amounts in ₹ · CGST/SGST for Maharashtra, IGST when the payer's GSTIN is from another state`,
+      sheetName: "Receipts",
+      showTotals: true,
+      columns: [
+        { header: "Receipt no.",         key: "receipt_no",  kind: "text", width: 22 },
+        { header: "Date",                key: "paid_at",     kind: "date" },
+        { header: "Voucher type",        key: "voucher",     kind: "text", width: 10 },
+        { header: "Party name",          key: "party",       kind: "text", width: 28 },
+        { header: "MRN",                 key: "mrn",         kind: "text", width: 10 },
+        { header: "GSTIN",               key: "gstin",       kind: "text", width: 17 },
+        { header: "Firm",                key: "firm",        kind: "text", width: 22 },
+        { header: "Place of supply",     key: "pos",         kind: "text", width: 18 },
+        { header: "Particulars",         key: "particulars", kind: "text", width: 18 },
+        { header: "Event / item",        key: "event",       kind: "text", width: 36 },
+        { header: "Event date",          key: "event_date",  kind: "text", width: 12 },
+        { header: "Committee",           key: "committee",   kind: "text", width: 26 },
+        { header: "Seats",               key: "seats",       kind: "number", width: 7 },
+        { header: "Attendees",           key: "attendees",   kind: "text", width: 30 },
+        { header: "Taxable value",       key: "taxable",     kind: "currency" },
+        { header: "GST rate",            key: "gst_rate",    kind: "percent", width: 9, skipTotal: true },
+        { header: "CGST",                key: "cgst",        kind: "currency" },
+        { header: "SGST",                key: "sgst",        kind: "currency" },
+        { header: "IGST",                key: "igst",        kind: "currency" },
+        { header: "Total received",      key: "total",       kind: "currency" },
+        { header: "Refunded",            key: "refunded",    kind: "currency" },
+        { header: "Net",                 key: "net",         kind: "currency" },
+        { header: "Received in",         key: "received_in", kind: "text", width: 20 },
+        { header: "Mode",                key: "mode",        kind: "text", width: 14 },
+        { header: "Bank",                key: "bank",        kind: "text", width: 14 },
+        { header: "Gateway txn ID",      key: "gateway_txn", kind: "text", width: 22 },
+        { header: "Bank ref / UTR",      key: "bank_ref",    kind: "text", width: 20 },
+        { header: "Our txn ID",          key: "our_txn",     kind: "text", width: 24 },
+        { header: "Email",               key: "email",       kind: "text", width: 26 },
+        { header: "Phone",               key: "phone",       kind: "text", width: 14 },
+        { header: "Status",              key: "status",      kind: "text", width: 12 },
+        { header: "Narration",           key: "narration",   kind: "text", width: 90 },
+        { header: "Payment ID",          key: "payment_id",  kind: "text", width: 38 },
+      ],
+      rows,
+    });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
 paymentsAdminRouter.get("/:id", async (req, res, next) => {
   try {
     const id = trim(req.params.id);
@@ -455,7 +549,9 @@ paymentsAdminRouter.get("/:id", async (req, res, next) => {
       .where(eq(paymentRefunds.payment_id, id))
       .orderBy(desc(paymentRefunds.requested_at));
 
-    res.json({ payment: p, refunds });
+    await ensureReceiptNumbers().catch(() => undefined);
+    const ledger = (await ledgerFor([id]).catch(() => new Map())).get(id) ?? null;
+    res.json({ payment: p, refunds, ledger });
   } catch (err) { handleApiError(err, res, next); }
 });
 

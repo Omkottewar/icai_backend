@@ -30,7 +30,8 @@ import { validatePassword } from "../auth/password.js";
 import { alertStudentAwaitingApproval, alertUnlistedMember, cleanMrn, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { db } from "../../db/client.js";
 import { roles, userRoleAssignments, icaiMemberMaster, siteSettings, users, memberProfiles } from "../../schema/index.js";
-import { hasLogin, sendCreateLoginEmailTo } from "../lib/loginInvite.js";
+import { hasLogin } from "../lib/loginInvite.js";
+import { completeTempLogin, mustChangePassword } from "../lib/tempLogins.js";
 import { applyNameParts, readNameParts } from "../lib/nameParts.js";
 import { getMemberFirm, readMemberFirm, stashMemberFirm } from "../lib/memberFirm.js";
 
@@ -494,15 +495,51 @@ authRouter.post("/resend-verification", resendVerificationLimiter, sameOrigin, a
   }
 });
 
-async function sendCreateLoginEmail(rawEmail: string): Promise<void> {
+// An account with no login yet (booked an event with only a membership
+// number, or added by the branch office) has no password to reset. Create
+// its Auth0 login with a random password nobody knows, so the normal
+// "Reset your password" email below lets the person set their own password
+// and sign in directly. Completing that reset also marks the email as
+// verified in Auth0, so the first sign-in links to this existing account.
+async function prepareLoginForReset(rawEmail: string): Promise<void> {
   const e = rawEmail.trim();
   const [u] = await db.select({ id: users.id, name: users.name, email: users.email, status: users.status })
     .from(users)
     .where(sql`lower(${users.email}) = lower(${e}) AND ${users.deleted_at} IS NULL`).limit(1);
   if (!u || u.status === "suspended") return;
-  if (await hasLogin(u.id)) return; // has a login — the normal reset email applies
-  await sendCreateLoginEmailTo(u, "reset");
+  if (await hasLogin(u.id)) return; // already has a login — the reset email applies as is
+  const throwaway = `${crypto.randomBytes(24).toString("base64url")}Aa1!`;
+  try {
+    await signupWithPassword({ email: u.email, password: throwaway, name: u.name || undefined });
+  } catch (err) {
+    // "user already exists" in Auth0 (e.g. signed up but never finished) is
+    // fine — the reset email still reaches them. Anything else is logged.
+    const code = err instanceof Auth0Error ? `${err.code ?? ""} ${err.message ?? ""}` : String(err);
+    if (!/exist|invalid_signup/i.test(code)) console.warn("[auth] create login for reset failed:", code); // eslint-disable-line no-console
+  }
 }
+
+// ─── POST /api/auth/set-new-password ───────────────────────────────────
+// First sign-in after a temporary password: set their own. Only for
+// accounts that still have a temporary password.
+authRouter.post("/set-new-password", sameOrigin, requireUser, async (req: AuthedRequest, res, next) => {
+  try {
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    if (password.length < 8 || !/[a-z]/.test(password) || !/[A-Z]/.test(password) || !/\d/.test(password)) {
+      return res.status(400).json({ error: "weak_password", message: "Use at least 8 characters with a capital letter, a small letter and a number." });
+    }
+    if (!(await mustChangePassword(req.user!.id))) {
+      return res.status(400).json({ error: "not_needed", message: "Your password is already set. Use “Forgot password” to change it." });
+    }
+    try {
+      await completeTempLogin(req.user!.id, password);
+    } catch (e) {
+      const msg = e instanceof Auth0Error ? (e.message || "Password not accepted") : (e instanceof Error ? e.message : String(e));
+      return res.status(400).json({ error: "password_rejected", message: /PasswordStrength|too weak|strength/i.test(msg) ? "That password is too weak. Try a longer one with letters, numbers and a symbol." : msg });
+    }
+    res.json({ ok: true });
+  } catch (err) { next(err); }
+});
 
 authRouter.post("/forgot-password", forgotPasswordLimiter, sameOrigin, async (req, res, next) => {
   try {
@@ -510,10 +547,9 @@ authRouter.post("/forgot-password", forgotPasswordLimiter, sameOrigin, async (re
     if (typeof email !== "string" || !email) {
       return res.status(400).json({ error: "missing_email", message: "Please enter your email." });
     }
-    // An account with no login yet (booked an event with only a membership
-    // number, or added by the branch): there's no password to reset, so
-    // email a link to create the login instead.
-    await sendCreateLoginEmail(email).catch(() => { /* never reveal anything */ });
+    // No login yet → create it first, so the reset email below works for
+    // everyone and they can sign in directly with their new password.
+    await prepareLoginForReset(email).catch(() => { /* never reveal anything */ });
     await requestPasswordReset(email).catch(() => {
       /* swallow â€” never reveal whether the email exists */
     });
@@ -663,6 +699,9 @@ authRouter.get("/me", requireUser, async (req: AuthedRequest, res, next) => {
       id, name, email, phone, primary_role, locale, avatar_id, branch_id,
       mrn: mp?.mrn ?? null,
       roles: assignments,
+      // Login created by the branch with a temporary password → the site
+      // asks them to set their own before anything else.
+      must_change_password: await mustChangePassword(id).catch(() => false),
     });
   } catch (err) {
     next(err);

@@ -11,6 +11,7 @@ import { buildCsv, sendCsv } from "../../lib/csv.js";
 import { notTestUser } from "../../lib/testAccounts.js";
 import { loginInviteSummary, listAccountsWithoutLogin, sendLoginInviteBatch } from "../../lib/loginInvite.js";
 import { sendReport } from "../../lib/reportsXlsx.js";
+import { issueTempLoginBatch, tempLoginSummary } from "../../lib/tempLogins.js";
 
 export const usersAdminRouter = Router();
 
@@ -45,6 +46,28 @@ usersAdminRouter.get("/login-invites/export.xlsx", async (_req, res, next) => {
       ],
       rows: rows.map((r) => ({ ...r, invite_status: r.invite_status ?? "not sent" })),
     });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// ─── Logins with a temporary password ────────────────────────────────────
+// Creates the login for accounts without one and emails a temporary
+// password; they set their own at first sign-in (lib/tempLogins.ts).
+//   GET  /temp-logins        counts + recent
+//   POST /temp-logins/send   { confirm: true, limit?, email?, retry_failed? }
+usersAdminRouter.get("/temp-logins", async (_req, res, next) => {
+  try { res.json(await tempLoginSummary()); } catch (err) { handleApiError(err, res, next); }
+});
+
+usersAdminRouter.post("/temp-logins/send", async (req: AuthedRequest, res, next) => {
+  try {
+    if (req.body?.confirm !== true) throw new ApiError(400, "Confirm before sending.");
+    const email = trim(req.body?.email);
+    const results = await issueTempLoginBatch(req.user!.id, {
+      limit: Number(req.body?.limit) || 20,
+      email: email || undefined,
+      retryFailed: req.body?.retry_failed === true,
+    });
+    res.json({ results, summary: await tempLoginSummary() });
   } catch (err) { handleApiError(err, res, next); }
 });
 
