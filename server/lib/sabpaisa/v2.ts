@@ -19,7 +19,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
-import { sabpaisaRequest } from "./relay.js";
+import { sabpaisaForwarder, sabpaisaRequest } from "./relay.js";
 
 const BASE = {
   staging:    "https://staging-sb-merchant-api.sabpaisa.in",
@@ -60,7 +60,9 @@ export function v2Status() {
     webhook_secret_set: Boolean(env("SABPAISA_V2_WEBHOOK_SECRET")),
     return_url: env("SABPAISA_V2_RETURN_URL") || `${siteOrigin()}/api/payments/sabpaisa-v2/return`,
     webhook_url: `${siteOrigin()}/api/payments/sabpaisa-v2/webhook`,
-    via_relay: Boolean(env("SABPAISA_PROXY_URL")),
+    via_relay: Boolean(env("SABPAISA_PROXY_URL")) || Boolean(sabpaisaForwarder()),
+    // 'forwarder' = the relay makes the call with curl; 'tunnel' = relay only passes it through.
+    relay_mode: sabpaisaForwarder() ? "forwarder" : env("SABPAISA_PROXY_URL") ? "tunnel" : null,
   };
 }
 
@@ -114,7 +116,22 @@ export function ensureV2TestTable(): Promise<void> {
 }
 
 // ─── HTTP helper ─────────────────────────────────────────────────────────
-export interface V2Reply { http_status: number; ok: boolean; body: any; raw?: string }
+export interface V2Reply {
+  http_status: number; ok: boolean; body: any; raw?: string;
+  // Filled when SabPaisa's Cloudflare blocks the call — the Ray ID and the IP
+  // Cloudflare saw are what SabPaisa needs to find and lift the block.
+  cloudflare?: { ray_id: string | null; seen_ip: string | null; reason: string | null };
+}
+
+function cloudflareBlockInfo(html: string): V2Reply["cloudflare"] | undefined {
+  if (!/cloudflare/i.test(html)) return undefined;
+  const pick = (re: RegExp) => (html.match(re)?.[1] ?? "").replace(/<[^>]+>/g, "").trim() || null;
+  return {
+    ray_id:  pick(/Ray ID:?\s*(?:<[^>]*>\s*)*([0-9a-f]{12,20})/i),
+    seen_ip: pick(/id="cf-footer-ip"[^>]*>\s*([0-9a-f.:]+)/i) ?? pick(/Your IP:?\s*(?:<[^>]*>\s*)*([0-9a-f.:]{7,45})/i),
+    reason:  pick(/<h1[^>]*>([\s\S]*?)<\/h1>/i) ?? pick(/<h2[^>]*>([\s\S]*?)<\/h2>/i),
+  };
+}
 
 async function call(cfg: V2Config, method: "GET" | "POST", path: string, payload?: unknown, extraHeaders: Record<string, string> = {}): Promise<V2Reply> {
   const headers: Record<string, string> = {
@@ -131,7 +148,7 @@ async function call(cfg: V2Config, method: "GET" | "POST", path: string, payload
   try { parsed = JSON.parse(res.text); } catch { /* not JSON */ }
   return parsed !== null
     ? { http_status: res.status, ok: res.ok, body: parsed }
-    : { http_status: res.status, ok: res.ok, body: null, raw: res.text.replace(/\s+/g, " ").slice(0, 600) };
+    : { http_status: res.status, ok: res.ok, body: null, cloudflare: cloudflareBlockInfo(res.text), raw: res.text.replace(/\s+/g, " ").slice(0, 600) };
 }
 
 const hmacHex = (key: string, msg: string) => createHmac("sha256", key).update(msg, "utf8").digest("hex");

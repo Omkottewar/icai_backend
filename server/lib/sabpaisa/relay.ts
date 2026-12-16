@@ -57,10 +57,67 @@ export async function sabpaisaPost(url: string, headers: Record<string, string>,
   return sabpaisaRequest("POST", url, headers, body, timeoutMs);
 }
 
-/** Any method (GET/POST) to a SabPaisa API URL — through the relay when configured. */
+// ─── Forwarder mode (preferred) ──────────────────────────────────────────
+// SabPaisa's Cloudflare blocks Node 22's requests even through the tunnel,
+// but lets curl through. With these three secrets set, the relay makes the
+// call itself with curl (scripts/sabpaisa-relay/forwarder.mjs):
+//   SABPAISA_FORWARDER_URL    https://15.206.13.246:8443
+//   SABPAISA_FORWARDER_TOKEN  shared token printed by install.sh
+//   SABPAISA_FORWARDER_CERT   the relay's certificate (base64), pinned here
+// The connection to the relay is HTTPS with that exact certificate, so the
+// keys in the request are encrypted on the way.
+type Forwarder = { url: URL; token: string; ca: string };
+
+export function sabpaisaForwarder(): Forwarder | null {
+  const raw = (process.env.SABPAISA_FORWARDER_URL ?? "").trim();
+  const token = (process.env.SABPAISA_FORWARDER_TOKEN ?? "").trim();
+  const certRaw = (process.env.SABPAISA_FORWARDER_CERT ?? "").trim();
+  if (!raw || !token || !certRaw) return null;
+  const ca = certRaw.includes("BEGIN CERTIFICATE") ? certRaw : Buffer.from(certRaw, "base64").toString("utf8");
+  try { return { url: new URL(raw), token, ca }; } catch { return null; }
+}
+
+function viaForwarder(f: Forwarder, method: "GET" | "POST", url: string, headers: Record<string, string>, body: string, timeoutMs: number): Promise<{ status: number; ok: boolean; text: string }> {
+  const payload = JSON.stringify({ method, url, headers, body: method === "GET" ? "" : body });
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      host: f.url.hostname,
+      port: Number(f.url.port) || 443,
+      path: "/forward",
+      method: "POST",
+      ca: f.ca, // only the relay's own certificate is trusted
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(payload).toString(),
+        "X-Relay-Token": f.token,
+      },
+      timeout: timeoutMs + 10_000, // the relay itself waits up to 25s for SabPaisa
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let j: any = null;
+        try { j = JSON.parse(text); } catch { /* below */ }
+        if (res.statusCode !== 200 || !j) return reject(new Error(`SabPaisa forwarder error (HTTP ${res.statusCode}): ${j?.error ?? text.slice(0, 120)}`));
+        if (!j.status) return reject(new Error(`SabPaisa forwarder could not reach SabPaisa: ${j.error ?? "unknown error"}`));
+        const status = Number(j.status);
+        resolve({ status, ok: status >= 200 && status < 300, text: String(j.body ?? "") });
+      });
+      res.on("error", reject);
+    });
+    req.once("timeout", () => req.destroy(new Error("SabPaisa forwarder timed out")));
+    req.once("error", (e) => reject(new Error(`SabPaisa forwarder unreachable: ${e.message}`)));
+    req.end(payload);
+  });
+}
+
+/** Any method (GET/POST) to a SabPaisa API URL — through the forwarder or relay when configured. */
 export async function sabpaisaRequest(method: "GET" | "POST", url: string, headers: Record<string, string>, body = "", timeoutMs = 20_000): Promise<{ status: number; ok: boolean; text: string }> {
-  const proxy = sabpaisaProxyUrl();
   const u = new URL(url);
+  const fwd = sabpaisaForwarder();
+  if (fwd && isSabPaisaHost(u.hostname)) return viaForwarder(fwd, method, url, headers, body, timeoutMs);
+  const proxy = sabpaisaProxyUrl();
   const sendBody = method !== "GET";
   if (!proxy || !isSabPaisaHost(u.hostname)) {
     const res = await fetch(url, { method, headers, body: sendBody ? body : undefined, signal: AbortSignal.timeout(timeoutMs) });
