@@ -2,7 +2,7 @@ import { Router } from "express";
 import { and, asc, desc, eq, ilike, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
 import {
-  users, roles, userRoleAssignments, branches, committees,
+  users, roles, userRoleAssignments, branches, committees, oauthLinks,
   checklistInstances, checklistInstanceSectionAssignments,
 } from "../../../schema/index.js";
 import type { AuthedRequest } from "../../middleware/requireUser.js";
@@ -11,6 +11,7 @@ import { buildCsv, sendCsv } from "../../lib/csv.js";
 import { notTestUser } from "../../lib/testAccounts.js";
 import { loginInviteSummary, listAccountsWithoutLogin, sendLoginInviteBatch } from "../../lib/loginInvite.js";
 import { sendReport } from "../../lib/reportsXlsx.js";
+import { changeDbUserEmail } from "../../auth/auth0.js";
 import { issueTempLoginBatch, issueTempLoginsFor, listTempLoginAccounts, tempLoginSummary } from "../../lib/tempLogins.js";
 
 export const usersAdminRouter = Router();
@@ -369,10 +370,34 @@ usersAdminRouter.patch("/:id", async (req: AuthedRequest, res, next) => {
       // assignments endpoints, not primary_role.)
     }
 
+    let row: typeof users.$inferSelect;
     try {
-      const [row] = await db.update(users).set(patch).where(eq(users.id, id)).returning();
-      res.json(row);
+      [row] = await db.update(users).set(patch).where(eq(users.id, id)).returning();
     } catch (e) { rethrowDbError(e); }
+
+    // Email corrected → move their email/password login to the new address
+    // too, so "Forgot password" and sign-in work with it. (Google sign-ins
+    // are matched by their Google account, nothing to change there.)
+    let login_email: { updated: number; error?: string } | undefined;
+    if (patch.email && patch.email !== String(existing.email ?? "").toLowerCase()) {
+      login_email = { updated: 0 };
+      const links = await db.select({ external_id: oauthLinks.external_id }).from(oauthLinks)
+        .where(and(eq(oauthLinks.user_id, id), eq(oauthLinks.provider, "auth0")));
+      for (const l of links) {
+        if (!String(l.external_id).startsWith("auth0|")) continue;
+        try {
+          await changeDbUserEmail(String(l.external_id), patch.email);
+          login_email.updated++;
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : String(e);
+          login_email.error = /exist|409/i.test(msg)
+            ? "Saved here, but another login already uses this email in Auth0 — sign-in still uses the old address."
+            : `Saved here, but the sign-in email couldn't be changed: ${msg}`;
+          console.error("[admin/users] auth0 email change failed:", msg); // eslint-disable-line no-console
+        }
+      }
+    }
+    res.json({ ...row!, login_email });
   } catch (err) { handleApiError(err, res, next); }
 });
 

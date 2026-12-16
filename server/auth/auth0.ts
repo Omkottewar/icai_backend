@@ -241,6 +241,17 @@ export async function setDbUserPassword(userId: string, password: string): Promi
 }
 
 /**
+ * Change the email of an email/password login (admin corrected a wrong
+ * address). Marked verified — the admin vouches for it, and a password
+ * reset still has to arrive at the new address to be used.
+ */
+export async function changeDbUserEmail(userId: string, email: string): Promise<void> {
+  await mgmt("PATCH", `/users/${encodeURIComponent(userId)}`, {
+    email: email.toLowerCase(), email_verified: true, verify_email: false, connection: dbConnection(),
+  });
+}
+
+/**
  * Create an email/password login with this password, already verified (no
  * verification email). If the email already has one, its password is set
  * instead. Returns the Auth0 user_id ("auth0|…").

@@ -136,6 +136,8 @@ function cloudflareBlockInfo(html: string): V2Reply["cloudflare"] | undefined {
 async function call(cfg: V2Config, method: "GET" | "POST", path: string, payload?: unknown, extraHeaders: Record<string, string> = {}): Promise<V2Reply> {
   const headers: Record<string, string> = {
     "X-Api-Key": cfg.apiKey,
+    // Every v2 call needs it (create order answered 401 "X-Merchant-Id header is required").
+    "X-Merchant-Id": cfg.merchantId,
     "Accept": "application/json",
     // SabPaisa's Cloudflare blocks requests with no User-Agent (same header as client.ts).
     "User-Agent": "Mozilla/5.0 (compatible; ICAI-Nagpur-Portal/1.0; +https://nagpur.icai.org)",
