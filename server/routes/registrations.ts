@@ -268,7 +268,8 @@ registrationsRouter.post("/:slug/pay-venue-due", bookingWriteLimiter, requireUse
   } catch (err) { handleApiError(err, res, next); }
 });
 
-registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUserOrGuest, async (req: GuestAwareRequest, res, next) => {
+// An account is required to book (no more MRN-only guest bookings).
+registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUser, async (req: GuestAwareRequest, res, next) => {
   try {
     const user = req.user!;
     const slug = need(trim(req.params.slug), "Event slug");
@@ -1066,7 +1067,7 @@ async function adminReviewerIds(branchId: string | null): Promise<string[]> {
 // Works for signed-in users and for members verified by membership number
 // (no sign-in) — the booking popup checks first whether they already have a
 // seat (e.g. "pay at venue" still due) and only offers the waitlist if not.
-registrationsRouter.post("/:slug/waitlist", bookingWriteLimiter, requireUserOrGuest, async (req: GuestAwareRequest, res, next) => {
+registrationsRouter.post("/:slug/waitlist", bookingWriteLimiter, requireUser, async (req: GuestAwareRequest, res, next) => {
   try {
     const user = req.user!;
     const slug = need(trim(req.params.slug), "Event slug");
