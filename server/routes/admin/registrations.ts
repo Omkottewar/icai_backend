@@ -10,6 +10,7 @@ import { buildCsv, sendCsv } from "../../lib/csv.js";
 import { sendReport } from "../../lib/reportsXlsx.js";
 import { notTestUser } from "../../lib/testAccounts.js";
 import { ensureEventOptionsTable } from "../../lib/eventOptions.js";
+import { surnameFirstSql } from "../../lib/nameParts.js";
 
 export const registrationsAdminRouter = Router();
 
@@ -54,7 +55,9 @@ const seatAmountSql = sql<number>`CASE WHEN ${payments.id} IS NULL THEN 0 ELSE C
   NULLIF(${payments.metadata} ->> 'per_seat_paise', '')::numeric::int,
   ${payments.amount_paise} / GREATEST(1, ${bookingSeatsSql})
 ) END`;
-const bookedByNameSql = sql<string | null>`(SELECT u2.name FROM users u2 WHERE u2.id = ${eventRegistrations.booked_by_user_id})`;
+// Names on this page: "Surname First Middle", no "CA" in front.
+const userNameSql = surnameFirstSql(sql`${eventRegistrations.user_id}`);
+const bookedByNameSql = surnameFirstSql(sql`${eventRegistrations.booked_by_user_id}`);
 const collectedModeSql = sql<string | null>`(${payments.metadata} ->> 'collected_mode')`;
 const collectedRefSql = sql<string | null>`(${payments.metadata} ->> 'collected_reference')`;
 const COLLECT_MODE_LABEL: Record<string, string> = { cash: "Cash", upi: "UPI", bank: "Bank transfer", card: "Card", cheque: "Cheque" };
@@ -98,6 +101,7 @@ function buildRegistrationFilters(query: Record<string, unknown>) {
   if (committee_id) conds.push(eq(events.committee_id, committee_id));
   if (q) conds.push(or(
     ilike(users.name,  `%${q}%`),
+    sql`${userNameSql} ILIKE ${"%" + q + "%"}`,
     ilike(users.email, `%${q}%`),
     ilike(users.phone, `%${q}%`),
     ilike(events.title, `%${q}%`),
@@ -154,7 +158,7 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
         event_committee_id:   events.committee_id,
         event_committee_name: committees.name,
         user_id: eventRegistrations.user_id,
-        user_name: users.name,
+        user_name: userNameSql,
         user_email: users.email,
         member_type: memberTypeSql,
         mrn: mrnSql,
@@ -204,7 +208,7 @@ function registrationOrder(sort: string, dir: string) {
   const tie = desc(eventRegistrations.registered_at);
   switch (sort) {
     case "event_starts_at": return [by(events.starts_at), tie];
-    case "user_name":       return [by(sql`lower(${users.name})`), tie];
+    case "user_name":       return [by(sql`lower(${userNameSql})`), tie];
     case "event_title":     return [by(sql`lower(${events.title})`), tie];
     case "status":          return [by(eventRegistrations.status), tie];
     case "attended_at":     return [by(eventRegistrations.attended_at), tie];
@@ -251,7 +255,7 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
 
     const rows = await db
       .select({
-        user_name:            users.name,
+        user_name:            userNameSql,
         user_email:           users.email,
         member_type:          memberTypeSql,
         mrn:                  mrnSql,
@@ -322,7 +326,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
 
     const raw = await db
       .select({
-        user_name:            users.name,
+        user_name:            userNameSql,
         user_email:           users.email,
         user_phone:           users.phone,
         member_type:          memberTypeSql,

@@ -12,7 +12,7 @@
 // Read/written with raw SQL only (not in the Drizzle schema) so no query
 // breaks on a machine that boots before the columns exist.
 
-import { sql } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { db } from "../../db/client.js";
 
 export type NameParts = { first: string; middle: string; last: string };
@@ -25,6 +25,21 @@ export function readNameParts(raw: unknown): NameParts | null {
   const r = raw as Record<string, unknown>;
   const p = { first: clean(r.first), middle: clean(r.middle), last: clean(r.last) };
   return p.first || p.last ? p : null;
+}
+
+/**
+ * SQL for a user's name shown as "Surname First Middle", without "CA".
+ * Uses the saved name parts; falls back to the full name (minus "CA") when
+ * the parts are empty. Reads the row as JSON so it still works on a
+ * database where the part columns haven't been added yet.
+ */
+export function surnameFirstSql(userId: SQL) {
+  return sql<string | null>`(SELECT nullif(btrim(regexp_replace(
+      CASE WHEN coalesce(j->>'first_name', '') <> '' OR coalesce(j->>'last_name', '') <> ''
+        THEN concat_ws(' ', nullif(j->>'last_name', ''), nullif(j->>'first_name', ''), nullif(j->>'middle_name', ''))
+        ELSE coalesce(j->>'name', '') END,
+      '^\\s*CA\\.?\\s+', '', 'i')), '')
+    FROM (SELECT to_jsonb(un) AS j FROM users un WHERE un.id = ${userId}) nm)`;
 }
 
 export function joinNameParts(p: NameParts): string {
