@@ -28,6 +28,8 @@ import { publicEventsRouter } from "./routes/events.js";
 import { registrationsRouter } from "./routes/registrations.js";
 import { memberVerifyRouter } from "./routes/memberVerify.js";
 import { publicCommitteesRouter } from "./routes/committees.js";
+import { ca2Router } from "./routes/ca2.js";
+import { startCa2AlertsCron } from "./lib/ca2.js";
 import { checklistTemplatesRouter } from "./routes/checklistTemplates.js";
 import { checklistInstancesRouter } from "./routes/checklistInstances.js";
 import { branchRouter } from "./routes/branch.js";
@@ -215,6 +217,7 @@ app.use("/api/events", eventChatRouter);
 // detail route inside this router also gets cached. Cookies (auth) bypass.
 app.use("/api/events", publicCache(60), publicEventsRouter);
 app.use("/api/committees", publicCache(300), publicCommitteesRouter);
+app.use("/api/ca2", ca2Router);
 app.use("/api/checklist-templates", checklistTemplatesRouter);
 app.use("/api/checklist-instances", checklistInstancesRouter);
 app.use("/api/branch", branchRouter);
@@ -401,6 +404,10 @@ startJobAlertsCron();
 // Payment reconciliation — 30-minute tick that checks SabPaisa payments
 // stuck in `pending` for over an hour via Transaction Enquiry.
 startPaymentReconciliationCron();
+
+// CA 2.0 — email members about new Fellowship events in the activity
+// groups they picked on /ca2-vision (lib/ca2.ts). CA2_ALERTS=0 turns it off.
+startCa2AlertsCron();
 
 // One-off: move personal documents out of the public storage bucket (see
 // lib/privateFilesMigration.ts). Runs once, in the background, a minute

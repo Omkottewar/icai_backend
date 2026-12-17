@@ -3,6 +3,7 @@ import { accessForUser } from "../../lib/accessControl.js";
 import { Router } from "express";
 import { and, asc, desc, eq, ilike, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getEventOptions, setEventOptions, type EventOptions } from "../../lib/eventOptions.js";
+import { getEventActivity, setEventActivity } from "../../lib/ca2.js";
 import { getExtraSpeakers, parseExtraSpeakers, setExtraSpeakers, type ExtraSpeaker } from "../../lib/eventSpeakers.js";
 import { cleanSpeakerEmail, getSpeakerAccess, getSpeakerEmails, syncSpeakerAccess } from "../../lib/eventSpeakerAccess.js";
 
@@ -342,8 +343,12 @@ eventsAdminRouter.get("/:id", async (req, res, next) => {
       speakerAccess = await getSpeakerAccess(row.event.id);
     } catch { /* table not ready */ }
 
+    let activity: string | null = null;
+    try { activity = await getEventActivity(row.event.id); } catch { /* table not ready */ }
+
     res.json({
       ...row.event,
+      activity,
       allow_pay_at_venue: opts.pay_at_venue,
       member_capacity: opts.member_capacity,
       non_member_capacity: opts.non_member_capacity,
@@ -445,7 +450,8 @@ eventsAdminRouter.post("/", canCreateEvents, async (req: AuthedRequest, res, nex
     if (pooledCapacity != null) row.capacity = pooledCapacity;
     const extra_speakers = await setExtraSpeakers(row.id, extraSpeakers);
     const speaker_access = await syncSpeakerAccess(row.id, speakerSlots(row.speaker_name, mainSpeakerEmail, extraSpeakers), req.user!.id);
-    res.status(201).json({ speaker_access, ...row, allow_pay_at_venue: created.pay_at_venue, allow_non_members: created.allow_non_members, non_member_fee_paise: created.non_member_fee_paise, member_capacity: created.member_capacity, non_member_capacity: created.non_member_capacity, extra_speakers });
+    const activity = await setEventActivity(row.id, req.body.activity);
+    res.status(201).json({ speaker_access, activity, ...row, allow_pay_at_venue: created.pay_at_venue, allow_non_members: created.allow_non_members, non_member_fee_paise: created.non_member_fee_paise, member_capacity: created.member_capacity, non_member_capacity: created.non_member_capacity, extra_speakers });
   } catch (err) { handleApiError(err, res, next); }
 });
 
@@ -519,7 +525,8 @@ eventsAdminRouter.patch("/:id", canEditEvents, async (req: AuthedRequest, res, n
     const speaker_access = extraSpeakers
       ? await syncSpeakerAccess(id, speakerSlots(row.speaker_name, mainSpeakerEmail, extraSpeakers), (req as AuthedRequest).user?.id ?? null)
       : undefined;
-    res.json({ speaker_access, ...row, allow_pay_at_venue: o.pay_at_venue, allow_non_members: o.allow_non_members, non_member_fee_paise: o.non_member_fee_paise, member_capacity: o.member_capacity, non_member_capacity: o.non_member_capacity, extra_speakers });
+    const activity = await setEventActivity(id, req.body.activity);
+    res.json({ speaker_access, activity, ...row, allow_pay_at_venue: o.pay_at_venue, allow_non_members: o.allow_non_members, non_member_fee_paise: o.non_member_fee_paise, member_capacity: o.member_capacity, non_member_capacity: o.non_member_capacity, extra_speakers });
   } catch (err) { handleApiError(err, res, next); }
 });
 
