@@ -16,6 +16,7 @@ import {
 import { ApiError, handleApiError, trim } from "../lib/apiError.js";
 import { storage } from "../lib/storage.js";
 import { ensureNewsletterSeries } from "../lib/newsletterSeries.js";
+import { videoSeriesMap } from "../lib/videoSeries.js";
 
 // One public router for everything you find under "Resources", "Gallery",
 // and the bottom of the About page. All endpoints filter hidden=false; the
@@ -356,10 +357,12 @@ branchContentRouter.get("/gallery-videos", async (req, res, next) => {
         inArray(galleryVideos.visibility, allowedVis),
       ))
       .orderBy(asc(galleryVideos.sort_order), desc(galleryVideos.occurred_on));
+    const seriesById = await videoSeriesMap().catch(() => new Map<string, string>());
 
     res.json({
       items: rows.map((r) => ({
         id:            r.id,
+        series:        seriesById.get(r.id) ?? null,
         title:         r.title,
         description:   r.description,
         provider:      r.provider,

@@ -1,8 +1,9 @@
 import { Router } from "express";
-import { asc, desc, eq } from "drizzle-orm";
+import { asc, desc, eq, sql } from "drizzle-orm";
 import { db } from "../../../db/client.js";
 import { galleryVideos } from "../../../schema/index.js";
 import { ApiError, handleApiError, need, trim } from "../../lib/apiError.js";
+import { setVideoSeries, videoSeriesMap } from "../../lib/videoSeries.js";
 
 export const galleryVideosAdminRouter = Router();
 
@@ -76,7 +77,8 @@ galleryVideosAdminRouter.get("/", async (_req, res, next) => {
   try {
     const rows = await db.select().from(galleryVideos)
       .orderBy(asc(galleryVideos.sort_order), desc(galleryVideos.occurred_on));
-    res.json({ items: rows });
+    const series = await videoSeriesMap().catch(() => new Map<string, string>());
+    res.json({ items: rows.map((r) => ({ ...r, series: series.get(r.id) ?? null })) });
   } catch (err) { next(err); }
 });
 
@@ -85,26 +87,53 @@ galleryVideosAdminRouter.get("/:id", async (req, res, next) => {
     const id = String(req.params.id);
     const [row] = await db.select().from(galleryVideos).where(eq(galleryVideos.id, id));
     if (!row) throw new ApiError(404, "Video not found");
-    res.json({ item: row });
+    const series = (await videoSeriesMap().catch(() => new Map<string, string>())).get(id) ?? null;
+    res.json({ item: { ...row, series } });
   } catch (err) { handleApiError(err, res, next); }
 });
 
+// The database only allowed the original types (migration 0062). Widen
+// the check once so "Podcast" can be saved (same list as EVENT_TYPES).
+let typesWidened: Promise<void> | null = null;
+function widenEventTypes(): Promise<void> {
+  if (!typesWidened) {
+    typesWidened = db.execute(sql.raw(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'gallery_videos_event_type_ck'
+                         AND pg_get_constraintdef(oid) LIKE '%Podcast%') THEN
+          ALTER TABLE gallery_videos DROP CONSTRAINT IF EXISTS gallery_videos_event_type_ck;
+          ALTER TABLE gallery_videos ADD CONSTRAINT gallery_videos_event_type_ck
+            CHECK (event_type IS NULL OR event_type IN ('Podcast', 'Technical', 'Cultural', 'Sports', 'Press', 'Social', 'Visit', 'Other'));
+        END IF;
+      END $$`))
+      .then(() => undefined)
+      .catch((e) => { typesWidened = null; throw e; });
+  }
+  return typesWidened;
+}
+
 galleryVideosAdminRouter.post("/", async (req, res, next) => {
   try {
+    await widenEventTypes();
     const [row] = await db.insert(galleryVideos).values(parseBody(req.body)).returning();
-    res.json({ item: row });
+    const series = await setVideoSeries(row.id, req.body?.series ?? null);
+    res.json({ item: { ...row, series: series ?? null } });
   } catch (err) { handleApiError(err, res, next); }
 });
 
 galleryVideosAdminRouter.patch("/:id", async (req, res, next) => {
   try {
+    await widenEventTypes();
     const id = String(req.params.id);
     const [row] = await db.update(galleryVideos)
       .set({ ...parseBody(req.body), updated_at: new Date() })
       .where(eq(galleryVideos.id, id))
       .returning();
     if (!row) throw new ApiError(404, "Video not found");
-    res.json({ item: row });
+    const series = req.body?.series !== undefined
+      ? await setVideoSeries(id, req.body.series)
+      : (await videoSeriesMap()).get(id) ?? null;
+    res.json({ item: { ...row, series: series ?? null } });
   } catch (err) { handleApiError(err, res, next); }
 });
 
