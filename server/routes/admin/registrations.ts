@@ -81,6 +81,9 @@ function buildRegistrationFilters(query: Record<string, unknown>) {
   const when         = trim(query.when);                // 'upcoming' | 'past'
   const member_type  = trim(query.member_type);         // 'member' | 'non_member' | 'mrn_unverified'
   const payment      = trim(query.payment);             // one of PAYMENT_STATES
+  // When the registration was made (yyyy-mm-dd) — "Registrations (month)" tile.
+  const regFrom      = trim(query.reg_from);
+  const regTo        = trim(query.reg_to);
 
   // Seats held by test accounts (users.is_test) are left out.
   const conds: any[] = [isNull(eventRegistrations.deleted_at), notTestUser(eventRegistrations.user_id)];
@@ -114,6 +117,9 @@ function buildRegistrationFilters(query: Record<string, unknown>) {
   if (toDate)   conds.push(sql`${events.starts_at} <  (${toDate}::date + INTERVAL '1 day')`);
   if (when === "upcoming") conds.push(sql`${events.starts_at} >= now()`);
   else if (when === "past") conds.push(sql`${events.starts_at} <  now()`);
+  const isDate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s);
+  if (isDate(regFrom)) conds.push(sql`${eventRegistrations.registered_at} >= ${regFrom}::timestamptz`);
+  if (isDate(regTo))   conds.push(sql`${eventRegistrations.registered_at} <  (${regTo}::date + INTERVAL '1 day')`);
   if (member_type === "member" || member_type === "non_member") conds.push(sql`${memberTypeSql} = ${member_type}`);
   else if (member_type === "mrn_unverified") conds.push(sql`${memberTypeSql} = 'member' AND ${users.signup_mrn_in_directory} = false`);
 
