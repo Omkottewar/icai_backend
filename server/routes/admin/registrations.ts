@@ -48,6 +48,14 @@ const paymentStateSql = sql<string>`CASE
   WHEN ${payments.status} IN ('refunded', 'partially_refunded') THEN 'refunded'
   WHEN ${payments.amount_paise} = 0 THEN 'free'
   ELSE 'unpaid' END`;
+// When the payment went through (same rule as the Tally ledger): SabPaisa →
+// first time we heard it succeeded; venue / UPI → when it was collected or
+// verified. NULL while unpaid, so unpaid rows sort after paid ones.
+const paidAtSql = sql<Date | null>`CASE WHEN ${payments.status} IN ('success', 'refunded', 'partially_refunded') THEN COALESCE(
+  CASE WHEN ${payments.provider} = 'sabpaisa'
+       THEN LEAST(${payments.return_received_at}, ${payments.webhook_received_at}, ${payments.last_verified_at})
+       ELSE ${payments.verified_at} END,
+  ${payments.verified_at}, ${payments.created_at}) END`;
 const bookingSeatsSql = sql<number>`(SELECT count(*)::int FROM event_registrations er2 WHERE er2.payment_id = ${payments.id} AND er2.deleted_at IS NULL)`;
 // This attendee's share of the booking amount, in paise.
 const seatAmountSql = sql<number>`CASE WHEN ${payments.id} IS NULL THEN 0 ELSE COALESCE(
@@ -139,7 +147,7 @@ function buildRegistrationFilters(query: Record<string, unknown>) {
 //   from / to    — event.starts_at date range (yyyy-mm-dd)
 //   when         — 'upcoming' / 'past' shortcut on event.starts_at
 // Sort:
-//   sort  — registered_at | attended_at | event_starts_at | user_name | event_title | status
+//   sort  — registered_at | paid_at | attended_at | event_starts_at | user_name | event_title | status
 //   dir   — asc | desc
 registrationsAdminRouter.get("/", async (req, res, next) => {
   try {
@@ -175,6 +183,7 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
         user_phone: users.phone,
         payment_id: eventRegistrations.payment_id,
         payment_state: paymentStateSql,
+        paid_at: paidAtSql,
         seat_amount_paise: seatAmountSql,
         booking_amount_paise: payments.amount_paise,
         booking_seats: bookingSeatsSql,
@@ -218,6 +227,7 @@ function registrationOrder(sort: string, dir: string) {
     case "event_title":     return [by(sql`lower(${events.title})`), tie];
     case "status":          return [by(eventRegistrations.status), tie];
     case "attended_at":     return [by(eventRegistrations.attended_at), tie];
+    case "paid_at":         return [by(paidAtSql), tie];
     case "amount":          return [by(seatAmountSql), tie];
     case "payment":         return [by(paymentStateSql), tie];
     case "member_type":     return [by(memberTypeSql), tie];
@@ -276,6 +286,7 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         attended_at:          eventRegistrations.attended_at,
         user_phone:           users.phone,
         payment_state:        paymentStateSql,
+        paid_at:              paidAtSql,
         seat_amount_paise:    seatAmountSql,
         booked_by_name:       bookedByNameSql,
         collected_mode:       collectedModeSql,
@@ -292,7 +303,7 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
 
     const csv = buildCsv(
       ["User", "Email", "Mobile", "Member / Non-member", "MRN", "MRN check", "Event", "Event date", "Committee", "Venue", "Mode",
-       "Status", "Registered at", "Attended at", "Payment", "Amount (Rs)", "Collected via", "UTR / Ref", "Booked by"],
+       "Status", "Registered at", "Attended at", "Payment", "Paid at", "Amount (Rs)", "Collected via", "UTR / Ref", "Booked by"],
       rows,
       (r) => [
         r.user_name,
@@ -310,6 +321,7 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         r.registered_at,
         r.attended_at,
         PAYMENT_LABEL[r.payment_state] ?? r.payment_state,
+        r.paid_at ?? "",
         r.seat_amount_paise ? (Number(r.seat_amount_paise) / 100).toFixed(2) : "",
         modeLabel(r.collected_mode),
         r.collected_ref ?? "",
@@ -344,6 +356,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         event_venue:          events.venue,
         status:               eventRegistrations.status,
         payment_state:        paymentStateSql,
+        paid_at:              paidAtSql,
         seat_amount_paise:    seatAmountSql,
         collected_mode:       collectedModeSql,
         collected_ref:        collectedRefSql,
@@ -377,6 +390,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
       committee: r.event_committee_name ?? "",
       status: STATUS_LABEL[String(r.status)] ?? String(r.status ?? ""),
       payment: PAYMENT_LABEL[r.payment_state] ?? r.payment_state ?? "",
+      paid_at: r.paid_at,
       amount: r.seat_amount_paise ? Number(r.seat_amount_paise) : null,
       collected_via: modeLabel(r.collected_mode),
       collected_ref: r.collected_ref ?? "",
@@ -412,6 +426,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         { header: "Committee", key: "committee", kind: "text", width: 24 },
         { header: "Status", key: "status", kind: "text", width: 12 },
         { header: "Payment", key: "payment", kind: "text", width: 20 },
+        { header: "Paid at", key: "paid_at", kind: "datetime", width: 18 },
         { header: "Amount", key: "amount", kind: "currency", width: 12 },
         { header: "Collected via", key: "collected_via", kind: "text", width: 14 },
         { header: "UTR / Ref", key: "collected_ref", kind: "text", width: 22 },
