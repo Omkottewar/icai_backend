@@ -57,12 +57,15 @@ export async function getPostLoginPath(userId: string, isNew: boolean): Promise<
       return link ? "/employer" : "/onboarding";
     }
 
-    if (isNew) return "/onboarding";
-
     const perms = await loadUserPermissions(userId);
-    for (const code of perms.codes) {
-      if (ADMIN_LANDING_ROLES.has(code)) return "/admin";
-    }
+    const officeBearer = [...perms.codes].some((c) => ADMIN_LANDING_ROLES.has(c));
+    // First sign-in: members/students/employers complete their profile.
+    // Branch staff / office bearers created by the admin go straight to
+    // their console (the profile form is for members, not staff).
+    const staffAccount = row?.primary_role === "staff" || row?.primary_role === "admin";
+    if (isNew && !staffAccount) return "/onboarding";
+
+    if (officeBearer) return "/admin";
     // Reading room gate staff go straight to the gate screen.
     if (perms.codes.has("reading_room_guard")) return "/reading-room/gate";
   } catch {

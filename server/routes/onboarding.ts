@@ -173,6 +173,11 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
         }
       }
 
+      // Branch office staff / admins: just name + mobile (saved above).
+      else if (role === "staff" || role === "admin") {
+        /* nothing role-specific */
+      }
+
       else {
         throw new ApiError(400, `Role '${role}' cannot self-onboard`);
       }
@@ -190,7 +195,7 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
       if (!saved) await stashMemberFirm(user.email, firm);
     }
 
-    res.json({ ok: true, redirect: user.primary_role === "employer" ? "/employer" : "/dashboard" });
+    res.json({ ok: true, redirect: user.primary_role === "employer" ? "/employer" : (role === "staff" || role === "admin") ? "/admin" : "/dashboard" });
   } catch (err) {
     if (err instanceof ApiError) return res.status(err.status).json({ error: err.message });
     next(err);
