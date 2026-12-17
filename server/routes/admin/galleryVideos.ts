@@ -8,7 +8,7 @@ export const galleryVideosAdminRouter = Router();
 
 const VISIBILITIES = new Set(["public", "members", "private"]);
 const PROVIDERS    = new Set(["youtube", "vimeo", "external"]);
-const EVENT_TYPES  = new Set(["Technical", "Cultural", "Sports", "Press", "Social", "Visit", "Other"]);
+const EVENT_TYPES  = new Set(["Podcast", "Technical", "Cultural", "Sports", "Press", "Social", "Visit", "Other"]);
 
 function parseDate(v: unknown): string | null {
   if (v === undefined || v === null || v === "") return null;
