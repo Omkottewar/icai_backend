@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
 import {
   users,
@@ -15,6 +15,47 @@ import { applyNameParts, readNameParts } from "../lib/nameParts.js";
 import { readMemberFirm, saveMemberFirm, stashMemberFirm } from "../lib/memberFirm.js";
 
 export const onboardingRouter = Router();
+
+// ─── GET /api/onboarding/prefill ─────────────────────────────────────────
+// What we already know, so the form doesn't ask again: the MRN given at
+// sign-up (or already linked), mobile, and — when the MRN is linked to this
+// account or the ICAI list has this same email — the ICAI list's details
+// (mobile, city, firm, FCA). `mrn_locked` = MRN already linked; the form
+// shows it instead of asking.
+onboardingRouter.get("/prefill", requireUser, async (req: AuthedRequest, res, next) => {
+  try {
+    const user = req.user!;
+    const [u] = (await db.execute(sql`
+      SELECT u.phone, u.signup_mrn, mp.mrn AS linked_mrn, mp.is_fca, mp.is_practising, mp.gender::text AS gender,
+             mp.city, mp.pincode,
+             to_jsonb(mp) ->> 'firm_name' AS firm_name, to_jsonb(mp) ->> 'firm_gstin' AS firm_gstin
+      FROM users u LEFT JOIN member_profiles mp ON mp.user_id = u.id AND mp.deleted_at IS NULL
+      WHERE u.id = ${user.id}::uuid`)) as unknown as Array<Record<string, any>>;
+    const mrn = cleanMrn(u?.linked_mrn || u?.signup_mrn || "");
+    let dir: Record<string, any> | undefined;
+    if (mrn) {
+      [dir] = (await db.execute(sql`
+        SELECT name, email, phone, city, firm_name, fca_flag FROM icai_member_master
+        WHERE ltrim(mrn, '0') = ${mrn} LIMIT 1`)) as unknown as Array<Record<string, any>>;
+    }
+    // Only show the ICAI list's details to the person they belong to.
+    const trusted = !!dir && (!!u?.linked_mrn || String(dir.email ?? "").trim().toLowerCase() === String(user.email ?? "").trim().toLowerCase());
+    const digits = (v: unknown) => String(v ?? "").replace(/\D/g, "").slice(-10);
+    res.set("cache-control", "no-store");
+    res.json({
+      mrn: u?.linked_mrn || u?.signup_mrn || "",
+      mrn_locked: !!u?.linked_mrn,
+      phone: digits(u?.phone) || (trusted ? digits(dir!.phone) : ""),
+      is_fca: u?.linked_mrn ? !!u.is_fca || (trusted && !!dir!.fca_flag) : (trusted && !!dir!.fca_flag),
+      is_practising: !!u?.is_practising,
+      gender: u?.gender || "unspecified",
+      city: u?.city || (trusted ? dir!.city : "") || "",
+      pincode: u?.pincode || "",
+      firm_name: u?.firm_name || (trusted ? dir!.firm_name : "") || "",
+      firm_gstin: u?.firm_gstin || "",
+    });
+  } catch (err) { next(err); }
+});
 
 // â”€â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const trim = (v: unknown) => (typeof v === "string" ? v.trim() : "");

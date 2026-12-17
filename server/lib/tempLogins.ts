@@ -107,8 +107,11 @@ export async function issueTempLogin(userId: string, issuedBy: string | null, op
   if (!u || u.deleted_at || u.status !== "active") return { user_id: userId, email: u?.email ?? "", name: u?.name ?? null, ok: false, error: "Account not active" };
 
   const [existing] = (await db.execute(sql`SELECT auth0_user_id, changed_at FROM temp_logins WHERE user_id = ${userId}::uuid`)) as unknown as Array<{ auth0_user_id: string; changed_at: Date | null }>;
+  // Only an email + password login counts here ("auth0|…"). Someone who
+  // signed up with Google ("google-oauth2|…") has no password, so they can
+  // be given one too — then both ways of signing in work for them.
   const [link] = await db.select({ id: oauthLinks.id }).from(oauthLinks)
-    .where(and(eq(oauthLinks.user_id, userId), eq(oauthLinks.provider, "auth0"))).limit(1);
+    .where(and(eq(oauthLinks.user_id, userId), eq(oauthLinks.provider, "auth0"), sql`${oauthLinks.external_id} LIKE 'auth0|%'`)).limit(1);
   if (existing?.changed_at) return { user_id: userId, email: u.email, name: u.name, ok: false, error: "Already set their own password" };
   if (link && !existing) return { user_id: userId, email: u.email, name: u.name, ok: false, error: "Already has a login" };
   if (existing && !opts.resend) return { user_id: userId, email: u.email, name: u.name, ok: false, error: "Temporary password already sent" };
