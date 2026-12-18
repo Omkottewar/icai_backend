@@ -68,6 +68,34 @@ const userNameSql = surnameFirstSql(sql`${eventRegistrations.user_id}`);
 const bookedByNameSql = surnameFirstSql(sql`${eventRegistrations.booked_by_user_id}`);
 const collectedModeSql = sql<string | null>`(${payments.metadata} ->> 'collected_mode')`;
 const collectedRefSql = sql<string | null>`(${payments.metadata} ->> 'collected_reference')`;
+// Firm details from the member's profile (firm_name / firm_gstin are raw
+// columns, see lib/memberFirm.ts). Falls back to firm details typed at
+// sign-up that are still waiting for the profile, and — for the firm name
+// only — the ICAI list entry for the member's linked MRN.
+const firmNameSql = sql<string | null>`COALESCE(
+  (SELECT COALESCE(NULLIF(btrim(mp.firm_name), ''),
+     (SELECT NULLIF(btrim(d.firm_name), '') FROM icai_member_master d WHERE ltrim(d.mrn, '0') = ltrim(mp.mrn, '0') LIMIT 1))
+   FROM member_profiles mp WHERE mp.user_id = ${eventRegistrations.user_id} AND mp.deleted_at IS NULL LIMIT 1),
+  (SELECT NULLIF(btrim(f.firm_name), '') FROM member_firm_pending f WHERE f.email = lower(${users.email})))`;
+const firmGstinSql = sql<string | null>`COALESCE(
+  (SELECT NULLIF(btrim(mp.firm_gstin), '') FROM member_profiles mp WHERE mp.user_id = ${eventRegistrations.user_id} AND mp.deleted_at IS NULL LIMIT 1),
+  (SELECT NULLIF(btrim(f.firm_gstin), '') FROM member_firm_pending f WHERE f.email = lower(${users.email})))`;
+// Membership no. to show: the linked one, else the one typed at sign-up.
+const mmbNoSql = sql<string | null>`COALESCE(${mrnSql}, NULLIF(btrim(${users.signup_mrn}), ''))`;
+// Transaction id: SabPaisa's id for online payments; the UTR / receipt no.
+// for payments collected at the venue or by UPI reference.
+const txnIdSql = sql<string | null>`COALESCE(NULLIF(${payments.sabpaisa_txn_id}, ''), NULLIF(${payments.metadata} ->> 'collected_reference', ''), NULLIF(${payments.upi_utr}, ''))`;
+// Every detail column shared by the list and both downloads.
+const detailFields = {
+  mmb_no:          mmbNoSql,
+  firm_name:       firmNameSql,
+  firm_gstin:      firmGstinSql,
+  txn_id:          txnIdSql,
+  our_ref:         payments.client_txn_id,
+  pay_mode:        payments.sabpaisa_payment_mode,
+  bank_name:       payments.sabpaisa_bank_name,
+  bank_txn_id:     payments.sabpaisa_bank_txn_id,
+};
 const COLLECT_MODE_LABEL: Record<string, string> = { cash: "Cash", upi: "UPI", bank: "Bank transfer", card: "Card", cheque: "Cheque" };
 const modeLabel = (m: unknown) => (m ? COLLECT_MODE_LABEL[String(m)] ?? String(m).toUpperCase() : "");
 
@@ -190,6 +218,7 @@ registrationsAdminRouter.get("/", async (req, res, next) => {
         booked_by_name: bookedByNameSql,
         collected_mode: collectedModeSql,
         collected_ref: collectedRefSql,
+        ...detailFields,
       })
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
@@ -291,6 +320,9 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         booked_by_name:       bookedByNameSql,
         collected_mode:       collectedModeSql,
         collected_ref:        collectedRefSql,
+        ...detailFields,
+        booking_amount_paise: payments.amount_paise,
+        booking_seats:        bookingSeatsSql,
       })
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
@@ -301,31 +333,48 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
       .orderBy(desc(events.starts_at), desc(eventRegistrations.registered_at))
       .limit(20_000);
 
+    const STATUS_LABEL: Record<string, string> = {
+      registered: "Registered", waitlisted: "Waitlisted", attended: "Attended",
+      no_show: "No-show", cancelled: "Cancelled",
+    };
     const csv = buildCsv(
-      ["User", "Email", "Mobile", "Member / Non-member", "MRN", "MRN check", "Event", "Event date", "Committee", "Venue", "Mode",
-       "Status", "Registered at", "Attended at", "Payment", "Paid at", "Amount (Rs)", "Collected via", "UTR / Ref", "Booked by"],
-      rows,
+      ["Sr no", "Event", "Member name", "Mmb no", "Mobile no", "Regd date & time", "Payment status", "GST no", "Firm name",
+       "Registration amount (Rs)", "Trnx id", "Email id",
+       "Member / Non-member", "MRN check", "Event date", "Committee", "Venue", "Mode", "Status", "Paid at",
+       "Payment mode", "Bank", "Bank ref no", "Our booking ref", "Collected via", "UTR / Ref",
+       "Booking total (Rs)", "Seats in booking", "Booked by", "Checked in at"],
+      rows.map((r, i) => ({ ...r, n: i + 1 })),
       (r) => [
-        r.user_name,
-        r.user_email,
-        r.user_phone ?? "",
-        r.member_type === "member" ? "Member" : r.member_type === "non_member" ? "Non-member" : "",
-        r.mrn ?? "",
-        r.member_type === "member" && r.mrn_in_directory === false ? "Not in ICAI list — please verify" : "",
+        r.n,
         r.event_title,
+        r.user_name,
+        r.mmb_no ?? "",
+        r.user_phone ?? "",
+        r.registered_at,
+        PAYMENT_LABEL[r.payment_state] ?? r.payment_state,
+        r.firm_gstin ?? "",
+        r.firm_name ?? "",
+        r.seat_amount_paise ? (Number(r.seat_amount_paise) / 100).toFixed(2) : "",
+        r.txn_id ?? "",
+        r.user_email,
+        r.member_type === "member" ? "Member" : r.member_type === "non_member" ? "Non-member" : "",
+        r.member_type === "member" && r.mrn_in_directory === false ? "Not in ICAI list — please verify" : "",
         r.event_starts_at,
         r.event_committee_name,
         r.event_venue,
         r.event_mode,
-        r.status,
-        r.registered_at,
-        r.attended_at,
-        PAYMENT_LABEL[r.payment_state] ?? r.payment_state,
+        STATUS_LABEL[String(r.status)] ?? r.status,
         r.paid_at ?? "",
-        r.seat_amount_paise ? (Number(r.seat_amount_paise) / 100).toFixed(2) : "",
+        r.pay_mode ?? "",
+        r.bank_name ?? "",
+        r.bank_txn_id ?? "",
+        r.our_ref ?? "",
         modeLabel(r.collected_mode),
         r.collected_ref ?? "",
+        r.booking_amount_paise ? (Number(r.booking_amount_paise) / 100).toFixed(2) : "",
+        r.booking_seats ?? "",
         r.booked_by_name ?? "",
+        r.attended_at ?? "",
       ],
     );
 
@@ -354,6 +403,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         event_starts_at:      events.starts_at,
         event_committee_name: committees.name,
         event_venue:          events.venue,
+        event_mode:           events.mode,
         status:               eventRegistrations.status,
         payment_state:        paymentStateSql,
         paid_at:              paidAtSql,
@@ -363,6 +413,9 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         booked_by_name:       bookedByNameSql,
         registered_at:        eventRegistrations.registered_at,
         attended_at:          eventRegistrations.attended_at,
+        ...detailFields,
+        booking_amount_paise: payments.amount_paise,
+        booking_seats:        bookingSeatsSql,
       })
       .from(eventRegistrations)
       .leftJoin(events, eq(events.id, eventRegistrations.event_id))
@@ -397,6 +450,18 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
       booked_by: r.booked_by_name ?? "",
       registered_at: r.registered_at,
       checked_in_at: r.attended_at,
+      mmb_no: r.mmb_no ?? "",
+      firm_name: r.firm_name ?? "",
+      firm_gstin: r.firm_gstin ?? "",
+      txn_id: r.txn_id ?? "",
+      our_ref: r.our_ref ?? "",
+      pay_mode: r.pay_mode ?? "",
+      bank_name: r.bank_name ?? "",
+      bank_txn_id: r.bank_txn_id ?? "",
+      venue: r.event_venue ?? "",
+      mode: r.event_mode ? String(r.event_mode).replace("_", " ") : "",
+      booking_amount: r.booking_amount_paise ? Number(r.booking_amount_paise) : null,
+      booking_seats: r.booking_seats ?? null,
     }));
 
     // Sub-title: which event(s) and filters this file covers.
@@ -414,24 +479,37 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
       sheetName: "Registrations",
       showTotals: true,
       columns: [
-        { header: "#", key: "n", kind: "number", width: 6, skipTotal: true },
-        { header: "Name", key: "name", kind: "text", width: 28 },
-        { header: "Email", key: "email", kind: "text", width: 30 },
-        { header: "Mobile", key: "phone", kind: "text", width: 14 },
-        { header: "Member / Non-member", key: "member", kind: "text", width: 14 },
-        { header: "MRN", key: "mrn", kind: "text", width: 10 },
-        { header: "MRN check", key: "mrn_check", kind: "text", width: 22 },
+        // The branch's format first…
+        { header: "Sr no", key: "n", kind: "number", width: 6, skipTotal: true },
         { header: "Event", key: "event", kind: "text", width: 40 },
+        { header: "Member name", key: "name", kind: "text", width: 28 },
+        { header: "Mmb no", key: "mmb_no", kind: "text", width: 10 },
+        { header: "Mobile no", key: "phone", kind: "text", width: 14 },
+        { header: "Regd date & time", key: "registered_at", kind: "datetime", width: 18 },
+        { header: "Payment status", key: "payment", kind: "text", width: 20 },
+        { header: "GST no", key: "firm_gstin", kind: "text", width: 18 },
+        { header: "Firm name", key: "firm_name", kind: "text", width: 28 },
+        { header: "Registration amount", key: "amount", kind: "currency", width: 14 },
+        { header: "Trnx id", key: "txn_id", kind: "text", width: 22 },
+        { header: "Email id", key: "email", kind: "text", width: 30 },
+        // …then every other detail.
+        { header: "Member / Non-member", key: "member", kind: "text", width: 14 },
+        { header: "MRN check", key: "mrn_check", kind: "text", width: 22 },
         { header: "Event date", key: "event_date", kind: "datetime", width: 18 },
         { header: "Committee", key: "committee", kind: "text", width: 24 },
+        { header: "Venue", key: "venue", kind: "text", width: 24 },
+        { header: "Mode", key: "mode", kind: "text", width: 10 },
         { header: "Status", key: "status", kind: "text", width: 12 },
-        { header: "Payment", key: "payment", kind: "text", width: 20 },
         { header: "Paid at", key: "paid_at", kind: "datetime", width: 18 },
-        { header: "Amount", key: "amount", kind: "currency", width: 12 },
+        { header: "Payment mode", key: "pay_mode", kind: "text", width: 14 },
+        { header: "Bank", key: "bank_name", kind: "text", width: 18 },
+        { header: "Bank ref no", key: "bank_txn_id", kind: "text", width: 22 },
+        { header: "Our booking ref", key: "our_ref", kind: "text", width: 22 },
         { header: "Collected via", key: "collected_via", kind: "text", width: 14 },
         { header: "UTR / Ref", key: "collected_ref", kind: "text", width: 22 },
+        { header: "Booking total", key: "booking_amount", kind: "currency", width: 14, skipTotal: true },
+        { header: "Seats in booking", key: "booking_seats", kind: "number", width: 8, skipTotal: true },
         { header: "Booked by", key: "booked_by", kind: "text", width: 22 },
-        { header: "Registered on", key: "registered_at", kind: "datetime", width: 18 },
         { header: "Checked in at", key: "checked_in_at", kind: "datetime", width: 18 },
       ],
       rows,

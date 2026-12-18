@@ -28,17 +28,17 @@ export function readNameParts(raw: unknown): NameParts | null {
 }
 
 /**
- * SQL for a user's name shown as "Surname First Middle", without "CA".
- * Uses the saved name parts; falls back to the full name (minus "CA") when
- * the parts are empty. Reads the row as JSON so it still works on a
+ * SQL for a user's name shown as "SURNAME FIRST MIDDLE" (capitals), without "CA".
+ * Uses the saved name parts; when they're empty, splits the full name the
+ * same way the database trigger does (last word = surname). Reads the row as JSON so it still works on a
  * database where the part columns haven't been added yet.
  */
 export function surnameFirstSql(userId: SQL) {
-  return sql<string | null>`(SELECT nullif(btrim(regexp_replace(
+  return sql<string | null>`(SELECT upper(nullif(btrim(regexp_replace(
       CASE WHEN coalesce(j->>'first_name', '') <> '' OR coalesce(j->>'last_name', '') <> ''
         THEN concat_ws(' ', nullif(j->>'last_name', ''), nullif(j->>'first_name', ''), nullif(j->>'middle_name', ''))
-        ELSE coalesce(j->>'name', '') END,
-      '^\\s*CA\\.?\\s+', '', 'i')), '')
+        ELSE coalesce((SELECT concat_ws(' ', p.last_name, p.first_name, p.middle_name) FROM icai_name_parts(j->>'name') p), j->>'name', '') END,
+      '^\\s*CA\\.?\\s+', '', 'i')), ''))
     FROM (SELECT to_jsonb(un) AS j FROM users un WHERE un.id = ${userId}) nm)`;
 }
 
