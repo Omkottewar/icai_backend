@@ -23,7 +23,7 @@ const STATUSES = ["registered", "waitlisted", "cancelled", "attended", "no_show"
 const mrnSql = sql<string | null>`(SELECT mp.mrn FROM member_profiles mp WHERE mp.user_id = ${eventRegistrations.user_id} AND mp.deleted_at IS NULL LIMIT 1)`;
 const memberTypeSql = sql<string>`CASE
   WHEN EXISTS (SELECT 1 FROM member_profiles mp WHERE mp.user_id = ${eventRegistrations.user_id} AND mp.deleted_at IS NULL) THEN 'member'
-  WHEN ${users.primary_role} IN ('guest', 'employer', 'employee') THEN 'non_member'
+  WHEN ${users.primary_role} IN ('guest', 'employer', 'employee', 'non_member') THEN 'non_member'
   ELSE 'other' END`;
 const MODES    = ["in_person", "online", "hybrid"] as const;
 

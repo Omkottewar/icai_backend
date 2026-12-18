@@ -33,7 +33,7 @@ export interface PoolCheck {
 
 const ACTIVE = sql`('registered','attended','no_show')`;
 // Row is a non-member: no membership number and a non-member account type.
-const NON_MEMBER_SQL = sql`(mp.user_id IS NULL AND u.primary_role IN ('guest','employer','employee'))`;
+const NON_MEMBER_SQL = sql`(mp.user_id IS NULL AND u.primary_role IN ('guest','employer','employee','non_member'))`;
 
 /** Current pool usage for one event; null when the event has no separate limits. */
 export async function seatPools(eventId: string, ex: Exec = db): Promise<SeatPools | null> {

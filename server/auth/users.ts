@@ -10,7 +10,7 @@ type Auth0Profile = {
   picture?: string;
 };
 
-type IntendedRole = "member" | "student" | "employer";
+type IntendedRole = "member" | "student" | "employer" | "non_member";
 
 // Typed errors so /callback can branch on them and redirect with friendly
 // messages instead of leaking 500s to the browser.

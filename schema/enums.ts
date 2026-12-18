@@ -6,6 +6,9 @@ export const userRoleEnum = pgEnum("user_role", [
   // receive email + in-app notifications, but no branch/committee scope.
   // Access is granted per event via event_speakers. Added in migration 0083.
   "guest",
+  // 'non_member' — people who sign up on their own and aren't CA members
+  // (pay the non-member fee). Added at boot by lib/memberStatus.ts.
+  "non_member",
 ]);
 
 export const roleScopeEnum = pgEnum("role_scope", [

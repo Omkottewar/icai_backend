@@ -94,7 +94,7 @@ usersAdminRouter.post("/login-invites/send", async (req: AuthedRequest, res, nex
 
 // â”€â”€â”€ helpers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
-const PRIMARY_ROLES = ["member", "student", "employer", "employee", "mcm", "chairman", "admin", "staff", "guest"] as const;
+const PRIMARY_ROLES = ["member", "student", "employer", "employee", "mcm", "chairman", "admin", "staff", "guest", "non_member"] as const;
 const USER_STATUSES = ["active", "inactive", "suspended", "pending_approval"] as const;
 
 function pickPrimaryRole(v: unknown): typeof PRIMARY_ROLES[number] {

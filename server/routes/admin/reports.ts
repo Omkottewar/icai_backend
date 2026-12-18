@@ -274,7 +274,7 @@ reportsAdminRouter.get("/payments-full.xlsx", async (req, res, next) => {
         mp.mrn,
         CASE WHEN mp.user_id IS NOT NULL THEN
                CASE WHEN a.signup_mrn_in_directory = false THEN 'Member (MRN not in ICAI list)' ELSE 'Member' END
-             WHEN a.primary_role IN ('guest', 'employer', 'employee') THEN 'Non-member'
+             WHEN a.primary_role IN ('guest', 'employer', 'employee', 'non_member') THEN 'Non-member'
              ELSE '' END            AS member_type,
         a.email                     AS attendee_email,
         b.name                      AS booked_by,

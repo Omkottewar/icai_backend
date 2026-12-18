@@ -215,7 +215,7 @@ onboardingRouter.post("/", sameOrigin, requireUser, async (req: AuthedRequest, r
       }
 
       // Branch office staff / admins: just name + mobile (saved above).
-      else if (role === "staff" || role === "admin") {
+      else if (role === "staff" || role === "admin" || role === "non_member") {
         /* nothing role-specific */
       }
 

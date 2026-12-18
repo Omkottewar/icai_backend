@@ -57,7 +57,7 @@ const clearCookieOpts = {
 };
 
 // Whitelist of self-signup roles.
-const SELF_SIGNUP_ROLES = ["member", "student", "employer"] as const;
+const SELF_SIGNUP_ROLES = ["member", "student", "employer", "non_member"] as const;
 type SelfSignupRole = typeof SELF_SIGNUP_ROLES[number];
 
 function parseRoleParam(raw: unknown): SelfSignupRole | null {

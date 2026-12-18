@@ -30,6 +30,7 @@ import { memberVerifyRouter } from "./routes/memberVerify.js";
 import { publicCommitteesRouter } from "./routes/committees.js";
 import { ca2Router } from "./routes/ca2.js";
 import { startCa2AlertsCron } from "./lib/ca2.js";
+import { ensureNonMemberRole } from "./lib/memberStatus.js";
 import { checklistTemplatesRouter } from "./routes/checklistTemplates.js";
 import { checklistInstancesRouter } from "./routes/checklistInstances.js";
 import { branchRouter } from "./routes/branch.js";
@@ -368,6 +369,7 @@ const bindHost = "0.0.0.0";
 // Make sure users.is_test exists before anything filters on it.
 ensureTestAccountsColumn().catch((e) => console.error("[boot] users.is_test column", e)); // eslint-disable-line no-console
 ensureNamePartsColumns().catch((e) => console.error("[boot] name parts columns", e)); // eslint-disable-line no-console
+ensureNonMemberRole().catch((e) => console.error("[boot] non_member role", e)); // eslint-disable-line no-console
 ensureMemberFirmColumns().catch((e) => console.error("[boot] member firm columns", e)); // eslint-disable-line no-console
 
 const server = app.listen(port, bindHost, () => {
