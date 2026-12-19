@@ -1,7 +1,8 @@
 ﻿import { Router } from "express";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "../../db/client.js";
-import { events, eventRegistrations, users, payments, roles, userRoleAssignments } from "../../schema/index.js";
+import { events, eventRegistrations, users, payments, roles, userRoleAssignments, eventSpeakers } from "../../schema/index.js";
+import { loadUserPermissions } from "../auth/permissions.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { requireUserOrGuest, signPaymentViewToken, type GuestAwareRequest } from "../lib/memberGuest.js";
@@ -155,7 +156,23 @@ registrationsRouter.get("/my-registrations", requireUser, async (req: AuthedRequ
         eq(eventRegistrations.user_id, req.user!.id),
         isNull(eventRegistrations.deleted_at),
       ));
-    res.json({ rows: rows.map((r) => ({ ...r, venue_due: Boolean(r.venue_due), payer_is_me: Boolean(r.payer_is_me) })) });
+    // Events whose chat this user can open without a seat: the ones they
+    // speak at, and (committee chairmen) their committee's events. Same
+    // rules as lib/eventChatAccess.ts, so the "Open chat" button shows.
+    const userId = req.user!.id;
+    const speaking = await db.select({ event_id: eventSpeakers.event_id }).from(eventSpeakers)
+      .where(eq(eventSpeakers.user_id, userId));
+    let chaired: Array<{ id: string }> = [];
+    const perms = await loadUserPermissions(userId).catch(() => null);
+    if (perms?.committeeChairmanOf?.length) {
+      chaired = await db.select({ id: events.id }).from(events)
+        .where(and(inArray(events.committee_id, perms.committeeChairmanOf), isNull(events.deleted_at)));
+    }
+    res.json({
+      rows: rows.map((r) => ({ ...r, venue_due: Boolean(r.venue_due), payer_is_me: Boolean(r.payer_is_me) })),
+      speaker_event_ids: speaking.map((s) => s.event_id),
+      chat_event_ids: Array.from(new Set([...speaking.map((s) => s.event_id), ...chaired.map((c) => c.id)])),
+    });
   } catch (err) { handleApiError(err, res, next); }
 });
 
