@@ -60,9 +60,22 @@ const canCreateEvents = eventsGridGate("events_create",
 const canEditEvents = eventsGridGate("events",
   "You can't edit events. Ask the Branch Chairman to give your role Edit on Events in Access control.");
 
+// Branch office roles (accountant, assistants, …) given access to a section
+// in the Access control grid work across ALL events — not just a
+// committee's. Committee chairmen / MCM keep their committee scoping, since
+// their grid access is meant for their own committee's events.
+const COMMITTEE_SCOPED_CODES = new Set(["committee_chairman", "mcm"]);
+async function seesAllEvents(userId: string, perms: Awaited<ReturnType<typeof loadUserPermissions>>, section: string): Promise<boolean> {
+  if (isBranchWide(perms)) return true;
+  const hasOfficeRole = [...perms.codes].some((c) => !COMMITTEE_SCOPED_CODES.has(c));
+  if (!hasOfficeRole) return false;
+  const access = await accessForUser(userId);
+  return access[section] === "view" || access[section] === "edit";
+}
+
 async function assertEventCommitteeScope(userId: string, committeeIds: Array<string | null | undefined>) {
   const perms = await loadUserPermissions(userId);
-  if (isBranchWide(perms)) return;
+  if (await seesAllEvents(userId, perms, "events")) return;
   const bad = committeeIds.filter(Boolean).some((id) => !perms.committeeChairmanOf.includes(String(id)));
   if (bad || perms.committeeChairmanOf.length === 0) {
     throw new ApiError(403, "You can only create or edit events for the committee you chair.");
@@ -207,7 +220,7 @@ eventsAdminRouter.get("/", async (req: AuthedRequest, res, next) => {
 
     // Look up the requester's permissions to decide whether to scope.
     const perms = await (await import("../../auth/permissions.js")).loadUserPermissions(req.user!.id);
-    const isBranchLevel = isBranchWide(perms);
+    const isBranchLevel = await seesAllEvents(req.user!.id, perms, "events");
 
     const conds = [isNull(events.deleted_at)];
     if (status && STATUSES.includes(status as any)) conds.push(eq(events.status, status as any));
@@ -882,7 +895,7 @@ eventsAdminRouter.patch("/:id/series", canEditEvents, async (req: AuthedRequest,
 eventsAdminRouter.get("/cancellation-requests", async (req: AuthedRequest, res, next) => {
   try {
     const perms = await (await import("../../auth/permissions.js")).loadUserPermissions(req.user!.id);
-    const isBranchLevel = isBranchWide(perms);
+    const isBranchLevel = await seesAllEvents(req.user!.id, perms, "cancellations");
 
     const conds: any[] = [
       isNull(eventRegistrations.deleted_at),
@@ -937,6 +950,9 @@ async function canDecideCancellation(req: AuthedRequest, res: any, next: any) {
     const perms = await (await import("../../auth/permissions.js")).loadUserPermissions(req.user!.id);
     const isBranchLevel = isBranchWide(perms, { includeTreasurer: false });
     if (isBranchLevel) return next();
+    // Office roles with Edit on "Cancellation requests" in Access control.
+    if ([...perms.codes].some((c) => !COMMITTEE_SCOPED_CODES.has(c) && c !== "branch_treasurer")
+        && (await accessForUser(req.user!.id)).cancellations === "edit") return next();
     if (perms.committeeChairmanOf.length > 0) {
       const [row] = await db
         .select({ committee_id: events.committee_id })
