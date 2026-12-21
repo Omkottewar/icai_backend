@@ -138,7 +138,7 @@ async function getUpcomingEvents(userId: string, now: Date) {
         eq(eventRegistrations.user_id, userId),
         isNull(eventRegistrations.deleted_at),
         isNull(events.deleted_at),
-        inArray(eventRegistrations.status, ["registered", "waitlisted"]),
+        inArray(eventRegistrations.status, ["registered"]),
         gt(events.starts_at, now),
       ),
     )

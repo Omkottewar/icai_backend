@@ -70,11 +70,10 @@ const collectedModeSql = sql<string | null>`(${payments.metadata} ->> 'collected
 const collectedRefSql = sql<string | null>`(${payments.metadata} ->> 'collected_reference')`;
 // Firm details from the member's profile (firm_name / firm_gstin are raw
 // columns, see lib/memberFirm.ts). Falls back to firm details typed at
-// sign-up that are still waiting for the profile, and — for the firm name
-// only — the ICAI list entry for the member's linked MRN.
+// sign-up that are still waiting for the profile. (Never the ICAI member
+// list — only what the member entered.)
 const firmNameSql = sql<string | null>`COALESCE(
-  (SELECT COALESCE(NULLIF(btrim(mp.firm_name), ''),
-     (SELECT NULLIF(btrim(d.firm_name), '') FROM icai_member_master d WHERE ltrim(d.mrn, '0') = ltrim(mp.mrn, '0') LIMIT 1))
+  (SELECT NULLIF(btrim(mp.firm_name), '')
    FROM member_profiles mp WHERE mp.user_id = ${eventRegistrations.user_id} AND mp.deleted_at IS NULL LIMIT 1),
   (SELECT NULLIF(btrim(f.firm_name), '') FROM member_firm_pending f WHERE f.email = lower(${users.email})))`;
 const firmGstinSql = sql<string | null>`COALESCE(

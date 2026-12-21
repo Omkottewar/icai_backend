@@ -31,27 +31,20 @@ onboardingRouter.get("/prefill", requireUser, async (req: AuthedRequest, res, ne
              to_jsonb(mp) ->> 'firm_name' AS firm_name, to_jsonb(mp) ->> 'firm_gstin' AS firm_gstin
       FROM users u LEFT JOIN member_profiles mp ON mp.user_id = u.id AND mp.deleted_at IS NULL
       WHERE u.id = ${user.id}::uuid`)) as unknown as Array<Record<string, any>>;
-    const mrn = cleanMrn(u?.linked_mrn || u?.signup_mrn || "");
-    let dir: Record<string, any> | undefined;
-    if (mrn) {
-      [dir] = (await db.execute(sql`
-        SELECT name, email, phone, city, firm_name, fca_flag FROM icai_member_master
-        WHERE ltrim(mrn, '0') = ${mrn} LIMIT 1`)) as unknown as Array<Record<string, any>>;
-    }
-    // Only show the ICAI list's details to the person they belong to.
-    const trusted = !!dir && (!!u?.linked_mrn || String(dir.email ?? "").trim().toLowerCase() === String(user.email ?? "").trim().toLowerCase());
+    // Only what the member gave us — the ICAI member list's details (email,
+    // phone, city, firm) are often old, so they're never used to fill this.
     const digits = (v: unknown) => String(v ?? "").replace(/\D/g, "").slice(-10);
     res.set("cache-control", "no-store");
     res.json({
       mrn: u?.linked_mrn || u?.signup_mrn || "",
       mrn_locked: !!u?.linked_mrn,
-      phone: digits(u?.phone) || (trusted ? digits(dir!.phone) : ""),
-      is_fca: u?.linked_mrn ? !!u.is_fca || (trusted && !!dir!.fca_flag) : (trusted && !!dir!.fca_flag),
+      phone: digits(u?.phone),
+      is_fca: !!u?.is_fca,
       is_practising: !!u?.is_practising,
       gender: u?.gender || "unspecified",
-      city: u?.city || (trusted ? dir!.city : "") || "",
+      city: u?.city || "",
       pincode: u?.pincode || "",
-      firm_name: u?.firm_name || (trusted ? dir!.firm_name : "") || "",
+      firm_name: u?.firm_name || "",
       firm_gstin: u?.firm_gstin || "",
     });
   } catch (err) { next(err); }

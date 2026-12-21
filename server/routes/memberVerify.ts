@@ -22,8 +22,8 @@ import { createHash, randomInt, timingSafeEqual } from "node:crypto";
 import { and, eq, gte, isNull, sql } from "drizzle-orm";
 import rateLimit from "express-rate-limit";
 import { db } from "../../db/client.js";
-import { users, memberProfiles, icaiMemberMaster, memberOtps, oauthLinks, eventRegistrations, payments } from "../../schema/index.js";
-import { alertUnlistedMember, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
+import { users, memberProfiles, memberOtps, oauthLinks, eventRegistrations, payments } from "../../schema/index.js";
+import { alertUnlistedMember, mrnInDirectory, mrnOwnership, MRN_TAKEN_MESSAGE } from "../lib/signupAlerts.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
 import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { sendEmail } from "../lib/email.js";
@@ -110,10 +110,10 @@ async function findMrn(mrn: string) {
     .where(and(mrnMatch(memberProfiles.mrn, mrn), isNull(memberProfiles.deleted_at), isNull(users.deleted_at)))
     .limit(1);
   if (owner) return { kind: "user" as const, ...owner };
-
-  const [dir] = await db.select({ mrn: icaiMemberMaster.mrn, name: icaiMemberMaster.name, email: icaiMemberMaster.email, phone: icaiMemberMaster.phone })
-    .from(icaiMemberMaster).where(mrnMatch(icaiMemberMaster.mrn, mrn)).limit(1);
-  if (dir?.email) return { kind: "directory" as const, ...dir, email: dir.email };
+  // Not on the portal yet. The ICAI member list is NOT used for the email —
+  // many emails there are old — so the member types their own email and the
+  // code goes there (start-new). The list only tells us whether the number
+  // exists (see /verify).
   return null;
 }
 
@@ -227,11 +227,12 @@ memberVerifyRouter.post("/lookup", lookupLimiter, async (req: AuthedRequest, res
       throw new ApiError(403, "This membership number is not active on the portal. Please contact the branch office.");
     }
 
+    // Already on the portal → code to that account's own email.
     const otp_id = await issueCode({
-      purpose: found.kind === "user" ? "existing" : "directory",
+      purpose: "existing",
       mrn, email: found.email, name: found.name,
-      user_id: found.kind === "user" ? found.user_id : null,
-      pending: found.kind === "directory" ? { name: found.name, email: found.email, phone: found.phone ?? "" } : {},
+      user_id: found.user_id,
+      pending: {},
     });
     res.json({
       known: true, mrn, otp_id,
@@ -277,7 +278,8 @@ memberVerifyRouter.post("/verify", lookupLimiter, async (req: AuthedRequest, res
       if (!user) throw new ApiError(404, "Member record not found. Please start again.");
     } else {
       const p = otp.pending as { name?: string; email?: string; phone?: string; name_parts?: unknown; firm?: { firm_name?: string | null; firm_gstin?: string | null } };
-      user = await ensureMemberUser(otp.mrn, { name: p.name || "Member", email: p.email || otp.email, phone: p.phone }, otp.purpose === "directory");
+      const inDirectory = await mrnInDirectory(otp.mrn);
+      user = await ensureMemberUser(otp.mrn, { name: p.name || "Member", email: p.email || otp.email, phone: p.phone }, inDirectory);
       if (p.name && user.name === p.name) await applyNameParts("users", user.id, readNameParts(p.name_parts));
       // Firm details typed on the form — only fill them in, never overwrite saved ones.
       if (p.firm && (p.firm.firm_name || p.firm.firm_gstin)) {
@@ -287,7 +289,7 @@ memberVerifyRouter.post("/verify", lookupLimiter, async (req: AuthedRequest, res
         }
       }
       // MRN typed by hand and not in the ICAI member list → tell the admins.
-      if (otp.purpose === "new") alertUnlistedMember(user, otp.mrn, "Event registration (membership number check)");
+      if (otp.purpose === "new" && !inDirectory) alertUnlistedMember(user, otp.mrn, "Event registration (membership number check)");
     }
 
     const [mp] = await db.select({ mrn: memberProfiles.mrn }).from(memberProfiles).where(eq(memberProfiles.user_id, user.id)).limit(1);

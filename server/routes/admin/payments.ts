@@ -275,8 +275,9 @@ paymentsAdminRouter.post("/:id/approve", async (req: AuthedRequest, res, next) =
         registered_count: events.registered_count,
       }).from(events).where(eq(events.id, event.id)).limit(1);
       const seatsLeft = fresh.capacity !== null ? fresh.capacity - fresh.registered_count : Infinity;
-      const willBeFull = (fresh.capacity !== null && seatsLeft < toCreate.length)
-        || (toCreate.length > 0 && !(await checkSeatPools(event.id, toCreate.map((h) => h.user_id), tx)).ok);
+      // No waitlist: a verified payment always confirms the seats.
+      void seatsLeft; void checkSeatPools;
+      const willBeFull = false;
       const regStatus: "registered" | "waitlisted" = willBeFull ? "waitlisted" : "registered";
 
       let createdRows: Array<{ id: string; user_id: string; status: string }> = [];

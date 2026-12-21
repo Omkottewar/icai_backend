@@ -80,7 +80,7 @@ export async function checkSeatPools(eventId: string, holderIds: string[], ex: E
     return {
       ok: false, code: "member_seats_full", pools,
       message: pools.memberLeft <= 0
-        ? `All ${pools.memberCapacity} member seats are booked. Use 'Join waitlist' instead.`
+        ? `Sorry, all ${pools.memberCapacity} member seats are booked.`
         : `Only ${pools.memberLeft} member seat${pools.memberLeft === 1 ? "" : "s"} left.`,
     };
   }
@@ -88,7 +88,7 @@ export async function checkSeatPools(eventId: string, holderIds: string[], ex: E
     return {
       ok: false, code: "non_member_seats_full", pools,
       message: pools.nonMemberLeft <= 0
-        ? `All ${pools.nonMemberCapacity} non-member seats are booked. Use 'Join waitlist' instead.`
+        ? `Sorry, all ${pools.nonMemberCapacity} non-member seats are booked.`
         : `Only ${pools.nonMemberLeft} non-member seat${pools.nonMemberLeft === 1 ? "" : "s"} left.`,
     };
   }

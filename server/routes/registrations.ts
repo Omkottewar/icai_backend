@@ -184,6 +184,21 @@ registrationsRouter.get("/my-registrations", requireUser, async (req: AuthedRequ
 //                   browser POSTs to SabPaisa. The event_registrations row
 //                   is created later by payments/confirm.ts once SabPaisa
 //                   confirms via the callback / Transaction Enquiry.
+// The waitlist has been removed. Anyone still holding an old waitlist entry
+// is treated as having no booking: the entry is closed when they book, so
+// the normal "already registered" checks and the payment step don't trip
+// over it.
+async function clearOldWaitlist(eventId: string, userIds: string[]) {
+  if (userIds.length === 0) return;
+  await db.update(eventRegistrations).set({ status: "cancelled", deleted_at: new Date() })
+    .where(and(
+      eq(eventRegistrations.event_id, eventId),
+      inArray(eventRegistrations.user_id, userIds),
+      eq(eventRegistrations.status, "waitlisted"),
+      isNull(eventRegistrations.deleted_at),
+    ));
+}
+
 // ─── Already booked? (for the booking popup) ────────────────────────────
 // After a member verifies (login or membership-number code), the popup asks
 // whether they already have a seat. A seat booked with "Pay at venue" that
@@ -201,7 +216,7 @@ async function myBookingFor(userId: string, slug: string) {
       eq(eventRegistrations.event_id, event.id),
       eq(eventRegistrations.user_id, userId),
       isNull(eventRegistrations.deleted_at),
-      inArray(eventRegistrations.status, ["registered", "waitlisted", "attended"]),
+      inArray(eventRegistrations.status, ["registered", "attended"]),
     )).limit(1);
   if (!reg) return { event, booking: null };
   const [p] = reg.payment_id ? await db.select().from(payments).where(eq(payments.id, reg.payment_id)).limit(1) : [];
@@ -332,6 +347,7 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUser, as
     if (!event || event.status !== "published") throw new ApiError(404, "Event not found");
     if (event.starts_at <= new Date()) throw new ApiError(400, "Registration is closed for this event");
 
+    if (includeSelf) await clearOldWaitlist(event.id, [user.id]);
     const [existing] = await db
       .select({ id: eventRegistrations.id, status: eventRegistrations.status })
       .from(eventRegistrations)
@@ -379,6 +395,7 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUser, as
       if (rows.length !== attendeeIds.length) {
         throw new ApiError(400, "One of the selected attendees no longer exists.");
       }
+      await clearOldWaitlist(event.id, attendeeIds);
       const existingReg = await db
         .select({ user_id: eventRegistrations.user_id })
         .from(eventRegistrations)
@@ -416,19 +433,16 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUser, as
       nonMemberIds.includes(id) && opts.non_member_fee_paise != null ? opts.non_member_fee_paise : event.fee_paise;
     const totalBase = seatHolderIds.reduce((sum, id) => sum + baseFor(id), 0);
 
-    // Capacity full → fall through to a waitlist registration on the free
-    // path. We still reject paid registrations against a full event to
-    // avoid charging for a non-confirmed seat — the UI should call
-    // /:slug/waitlist below instead in that case.
+    // No waitlist: a full event (or not enough seats) is simply refused.
     const seatsLeft = event.capacity !== null ? event.capacity - event.registered_count : Infinity;
     const isFull = event.capacity !== null && seatsLeft <= 0;
-    if (totalBase > 0 && seatsLeft < totalSeats) {
+    if (seatsLeft < totalSeats) {
       throw new ApiError(400, isFull
-        ? "This event is full. Use 'Join waitlist' instead."
-        : `Only ${seatsLeft} seat${seatsLeft === 1 ? '' : 's'} left — reduce the number of attendees or try 'Join waitlist'.`);
+        ? "Sorry, this event is full."
+        : `Only ${seatsLeft} seat${seatsLeft === 1 ? '' : 's'} left — please reduce the number of attendees.`);
     }
     // Separate member / non-member seat limits (when the event has them).
-    if (totalBase > 0) {
+    {
       const pool = await checkSeatPools(event.id, seatHolderIds);
       if (!pool.ok) {
         return res.status(400).json({ error: pool.message, message: pool.message, code: pool.code });
@@ -460,12 +474,11 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUser, as
           capacity: events.capacity,
           registered_count: events.registered_count,
         }).from(events).where(eq(events.id, event.id)).for("update").limit(1);
-        // If full at this exact moment, register as waitlisted instead of
-        // rejecting. The cancel endpoint auto-promotes the oldest waitlist
-        // entry, so the user gets in if a seat opens up.
+        // Filled up at this exact moment → refuse (there's no waitlist).
         const wouldBeFull = (fresh.capacity !== null && fresh.registered_count >= fresh.capacity)
           || !(await checkSeatPools(event.id, [user.id], tx)).ok;
-        const status = wouldBeFull ? "waitlisted" : "registered";
+        if (wouldBeFull) throw new ApiError(400, "Sorry, this event just filled up.");
+        const status = "registered" as const;
 
         const [inserted] = await tx.insert(eventRegistrations).values({
           event_id: event.id,
@@ -1005,8 +1018,11 @@ export async function performRegistrationCancellation(registrationId: string): P
       }).where(eq(events.id, event.id));
     }
 
+    // The waitlist has been removed — a freed seat simply becomes available
+    // to book again; nobody is moved up automatically.
     let promoted: { id: string; user_id: string } | null = null;
-    if (wasConfirmed) {
+    const promoteFromWaitlist = false as boolean;
+    if (wasConfirmed && promoteFromWaitlist) {
       const candidates = await tx
         .select({ id: eventRegistrations.id, user_id: eventRegistrations.user_id })
         .from(eventRegistrations)
@@ -1086,6 +1102,8 @@ async function adminReviewerIds(branchId: string | null): Promise<string[]> {
 // seat (e.g. "pay at venue" still due) and only offers the waitlist if not.
 registrationsRouter.post("/:slug/waitlist", bookingWriteLimiter, requireUser, async (req: GuestAwareRequest, res, next) => {
   try {
+    // The waitlist has been removed.
+    throw new ApiError(410, "This event is full. The waitlist is no longer available.");
     const user = req.user!;
     const slug = need(trim(req.params.slug), "Event slug");
 

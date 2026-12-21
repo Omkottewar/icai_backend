@@ -279,8 +279,13 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
     }).from(events).where(eq(events.id, event.id)).limit(1);
     const seatsLeft = fresh.capacity !== null ? fresh.capacity - fresh.registered_count : Infinity;
     // Also over the member / non-member limit (when the event has one) → waitlist.
-    const willBeFull = (fresh.capacity !== null && seatsLeft < toCreate.length)
+    // No waitlist any more: someone who has PAID always gets their seat,
+    // even if the event filled up while they were paying (a seat or two
+    // over the limit is better than taking money without a seat).
+    const overLimit = (fresh.capacity !== null && seatsLeft < toCreate.length)
       || (toCreate.length > 0 && !(await checkSeatPools(event.id, toCreate.map((h) => h.user_id), tx)).ok);
+    if (overLimit) console.warn(`[payments] ${payment.id}: event ${event.id} over its seat limit after payment — seats confirmed anyway`); // eslint-disable-line no-console
+    const willBeFull = false;
     const regStatus: "registered" | "waitlisted" = willBeFull ? "waitlisted" : "registered";
 
     let createdRows: Array<{ id: string; user_id: string; status: string }> = [];

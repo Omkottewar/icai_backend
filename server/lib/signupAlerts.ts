@@ -110,10 +110,11 @@ export function alertStudentAwaitingApproval(p: Person, how: string) {
 // ─── One membership number = one account ──────────────────────────────────
 // `taken`: another live account already holds this MRN — linked to it
 // (member_profiles) or given on its sign-up form (users.signup_mrn).
-// `canLink`: safe to link to `email` without an email code — nobody holds
-// it, and the ICAI member list either doesn't have it or lists this email.
-// Otherwise the member confirms it later with a code sent to the email in
-// the ICAI list (member-verify link flow).
+// `canLink`: safe to link to this account — nobody else holds it.
+// The ICAI member list is used ONLY to check that the number exists
+// (`inDirectory`); its email / phone / other details are never used — the
+// email the member typed at sign-up is the one that counts (many list
+// emails are old).
 export async function mrnOwnership(mrnRaw: string, email: string, selfUserId?: string | null) {
   const mrn = cleanMrn(mrnRaw);
   const empty = { mrn, taken: false, canLink: false, inDirectory: false, directoryEmail: null as string | null };
@@ -133,7 +134,7 @@ export async function mrnOwnership(mrnRaw: string, email: string, selfUserId?: s
     .where(sql`ltrim(${icaiMemberMaster.mrn}, '0') = ${mrn}`).limit(1);
   const taken = Boolean(linked || declared);
   const directoryEmail = dir?.email?.trim().toLowerCase() || null;
-  const canLink = !taken && (!dir || !directoryEmail || directoryEmail === email.trim().toLowerCase());
+  const canLink = !taken;
   return { mrn, taken, canLink, inDirectory: Boolean(dir), directoryEmail };
 }
 
