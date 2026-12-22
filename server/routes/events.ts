@@ -37,9 +37,9 @@ async function poolsFor(ids: string[], opts: Map<string, any>) {
   return out;
 }
 
-function publicOptions(o?: { allow_non_members: boolean; non_member_fee_paise: number | null }) {
+function publicOptions(o?: { allow_non_members: boolean; non_member_fee_paise: number | null; registration_closed?: boolean }) {
   const v = o ?? DEFAULT_EVENT_OPTIONS;
-  return { allow_non_members: v.allow_non_members, non_member_fee_paise: v.non_member_fee_paise };
+  return { allow_non_members: v.allow_non_members, non_member_fee_paise: v.non_member_fee_paise, registration_closed: !!v.registration_closed };
 }
 
 // â”€â”€â”€ GET /api/events â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€

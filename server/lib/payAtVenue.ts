@@ -42,6 +42,7 @@ export async function bookPayAtVenue(failedPaymentId: string): Promise<{ payment
   const [event] = await db.select().from(events).where(and(eq(events.id, failed.ref_id), isNull(events.deleted_at))).limit(1);
   if (!event || event.status !== "published") throw new ApiError(404, "Event not found");
   if (event.starts_at <= new Date()) throw new ApiError(400, "Registration is closed for this event");
+  if ((await getEventOptions(event.id)).registration_closed) throw new ApiError(400, "Registration for this event has been closed.");
   if (!(await getPayAtVenue(event.id))) throw new ApiError(400, "Pay at venue is not available for this event.");
 
   const meta = (failed.metadata ?? {}) as Record<string, any>;

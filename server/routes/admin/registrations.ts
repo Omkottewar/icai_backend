@@ -11,6 +11,7 @@ import { sendReport } from "../../lib/reportsXlsx.js";
 import { notTestUser } from "../../lib/testAccounts.js";
 import { ensureEventOptionsTable } from "../../lib/eventOptions.js";
 import { surnameFirstSql } from "../../lib/nameParts.js";
+import { issueAndEmailInvoice } from "../../lib/invoices.js";
 
 export const registrationsAdminRouter = Router();
 
@@ -974,6 +975,8 @@ registrationsAdminRouter.post("/:id/collect", async (req: AuthedRequest, res, ne
       after: { mode, reference, amount_paise: payment.amount_paise, seats: seats.length, event_id: reg.event_id },
       note: `Collected Rs ${(payment.amount_paise / 100).toFixed(2)} at venue by ${modeLabel(mode)}${reference ? ` ref ${reference}` : ""} (${seats.length} seat${seats.length === 1 ? "" : "s"})`,
     });
+    // GST invoice for the amount collected at the venue (emailed to the payer).
+    void issueAndEmailInvoice(payment.id);
     res.json({ ok: true, amount_paise: payment.amount_paise, seats: seats.length, mode, reference });
   } catch (err) { handleApiError(err, res, next); }
 });

@@ -21,6 +21,7 @@ import { notifyAsync } from "../notify.js";
 import { dispatchJobAlerts } from "../jobAlerts.js";
 import { settleVenueBookingPaidOnline, settleVenueDueInTx } from "../payAtVenue.js";
 import { checkSeatPools } from "../seatPools.js";
+import { issueAndEmailInvoice } from "../invoices.js";
 
 function paiseToRupees(p: number): string {
   return (p / 100).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -433,6 +434,9 @@ export async function confirmPaymentAndFulfil(paymentId: string): Promise<Confir
       // eslint-disable-next-line no-console
       console.error("[confirm] settling pay-at-venue booking failed:", err);
     });
+    // GST invoice for an event booking (emailed to the payer). Skips
+    // anything that isn't an event booking; never blocks the payment.
+    void issueAndEmailInvoice(paymentId);
   }
 
   return {

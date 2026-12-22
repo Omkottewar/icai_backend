@@ -128,7 +128,7 @@ export const SECTIONS: Section[] = [
     defaults: d(["branch_treasurer"], "edit") },
   { key: "iut", label: "IUT transfers", group: "Finance", nav: "/admin/iut-transfers", api: ["/iut-transfers"],
     defaults: d(["branch_treasurer"], "edit") },
-  { key: "payments", label: "Payments", group: "Finance", nav: "/admin/payments", api: ["/payments"],
+  { key: "payments", label: "Payments & invoices", group: "Finance", nav: "/admin/payments", api: ["/payments", "/invoices"],
     defaults: d(["branch_treasurer", "accountant"], "edit") },
   { key: "cabf", label: "CABF requests", group: "Finance", nav: "/admin/cabf", api: ["/cabf"],
     defaults: d(["branch_treasurer"], "edit") },

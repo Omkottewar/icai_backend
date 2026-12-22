@@ -55,6 +55,7 @@ import {
 import { jobCategoriesAdminRouter } from "./jobCategories.js";
 import { jobSubscribersAdminRouter } from "./jobSubscribers.js";
 import { accessControlAdminRouter } from "./accessControl.js";
+import { invoicesAdminRouter } from "./invoices.js";
 import { sectionAccessGate } from "../../lib/accessControl.js";
 
 export const adminRouter = Router();
@@ -124,6 +125,7 @@ adminRouter.use("/events", eventsAdminRouter);
 // :eventId when Express strips the parent mount path.
 adminRouter.use("/events/:eventId/speakers", eventSpeakersAdminRouter);
 adminRouter.use("/registrations", registrationsAdminRouter);
+adminRouter.use("/invoices", invoicesAdminRouter);
 adminRouter.use("/stats", statsAdminRouter);
 adminRouter.use("/files", filesAdminRouter);
 adminRouter.use("/users", usersAdminRouter);

@@ -25,6 +25,7 @@ import { ensureReceiptNumbers, financialYear, ledgerFor, receivedPaymentIds } fr
 import { sendReport } from "../../lib/reportsXlsx.js";
 import { realPayer, REAL_PAYER_P } from "../../lib/testAccounts.js";
 import { lastReconcileRun, reconcileStuckPayments } from "../../lib/paymentReconciliationCron.js";
+import { issueAndEmailInvoice } from "../../lib/invoices.js";
 
 // Compact helper: null for empty paths so the admin UI can skip the
 // "View screenshot" link when no attachment was submitted.
@@ -346,6 +347,9 @@ paymentsAdminRouter.post("/:id/approve", async (req: AuthedRequest, res, next) =
         });
       }
     }
+
+    // GST invoice for the verified payment (emailed to the payer).
+    if (!result.alreadyApproved) void issueAndEmailInvoice(id);
 
     res.json({
       ok: true,

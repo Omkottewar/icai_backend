@@ -4,14 +4,14 @@ import { db } from "../../db/client.js";
 import { events, eventRegistrations, users, payments, roles, userRoleAssignments, eventSpeakers } from "../../schema/index.js";
 import { loadUserPermissions } from "../auth/permissions.js";
 import { ApiError, handleApiError, need, trim } from "../lib/apiError.js";
-import { requireUser, type AuthedRequest } from "../middleware/requireUser.js";
+import { optionalUser, requireUser, type AuthedRequest } from "../middleware/requireUser.js";
 import { requireUserOrGuest, signPaymentViewToken, type GuestAwareRequest } from "../lib/memberGuest.js";
 import { bookingWriteLimiter } from "../middleware/rateLimit.js";
 import { notifyAsync } from "../lib/notify.js";
 import { streamCertificate } from "../lib/certificates.js";
 import { buildCalendar } from "../lib/ical.js";
 import { buildInitRedirect as buildSabpaisaInit, paiseToRupees as spPaiseToRupees } from "../lib/sabpaisa/client.js";
-import { createHmac } from "node:crypto";
+import { createHmac, timingSafeEqual } from "node:crypto";
 import { memberProfiles } from "../../schema/index.js";
 import { getEventOptions } from "../lib/eventOptions.js";
 import { checkSeatPools } from "../lib/seatPools.js";
@@ -19,6 +19,7 @@ import { isNonMemberRole } from "../lib/memberStatus.js";
 import { alertUnlistedMember, cleanMrn, mrnInDirectory } from "../lib/signupAlerts.js";
 import { activeVenueSeats, amountForSeats, createVenueOnlinePayment } from "../lib/payAtVenue.js";
 import { applyNameParts, readNameParts, type NameParts } from "../lib/nameParts.js";
+import { ensureInvoiceTables, getInvoice, invoiceToken, streamInvoicePdf } from "../lib/invoices.js";
 
 // IST formatter used in notification copy. The events themselves store UTC;
 // users expect to see local time.
@@ -199,6 +200,44 @@ async function clearOldWaitlist(eventId: string, userIds: string[]) {
     ));
 }
 
+// ─── GST invoices (member side) ──────────────────────────────────────────
+// GET /api/events/my-invoices — invoices for bookings this member paid for.
+registrationsRouter.get("/my-invoices", requireUser, async (req: AuthedRequest, res, next) => {
+  try {
+    await ensureInvoiceTables();
+    const rows = (await db.execute(sql`
+      SELECT i.payment_id, i.invoice_no, i.invoice_date::text AS invoice_date,
+             i.data->>'title' AS title, i.data->'event'->>'title' AS event_title,
+             (i.data->>'total_paise')::bigint AS total_paise
+      FROM event_invoices i JOIN payments p ON p.id = i.payment_id
+      WHERE p.payer_user_id = ${req.user!.id}::uuid
+      ORDER BY i.invoice_date DESC, i.seq DESC LIMIT 50`)) as unknown as Array<Record<string, any>>;
+    res.set("cache-control", "no-store");
+    res.json({ rows: rows.map((r) => ({ ...r, total_paise: Number(r.total_paise) })) });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
+// GET /api/events/invoices/:paymentId.pdf — the payer (signed in), an admin
+// opening it from the email, or anyone holding the signed link in the email.
+registrationsRouter.get("/invoices/:paymentId.pdf", optionalUser, async (req: AuthedRequest, res, next) => {
+  try {
+    const id = trim(req.params.paymentId);
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new ApiError(400, "Invalid invoice link");
+    const inv = await getInvoice(id);
+    if (!inv) throw new ApiError(404, "Invoice not found");
+    const t = trim(req.query.t);
+    const want = invoiceToken(id);
+    const linkOk = t.length === want.length && timingSafeEqual(Buffer.from(t), Buffer.from(want));
+    if (!linkOk && (!req.user || req.user.id !== inv.payer_user_id)) {
+      throw new ApiError(req.user ? 403 : 401, req.user ? "This invoice belongs to another account." : "Please sign in to download this invoice.");
+    }
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${inv.invoice_no.replace(/\//g, "-")}.pdf"`);
+    res.setHeader("Cache-Control", "private, no-store");
+    streamInvoicePdf(res, inv);
+  } catch (err) { handleApiError(err, res, next); }
+});
+
 // ─── Already booked? (for the booking popup) ────────────────────────────
 // After a member verifies (login or membership-number code), the popup asks
 // whether they already have a seat. A seat booked with "Pay at venue" that
@@ -346,6 +385,8 @@ registrationsRouter.post("/:slug/register", bookingWriteLimiter, requireUser, as
 
     if (!event || event.status !== "published") throw new ApiError(404, "Event not found");
     if (event.starts_at <= new Date()) throw new ApiError(400, "Registration is closed for this event");
+    // Stopped by an admin (even with seats left).
+    if ((await getEventOptions(event.id)).registration_closed) throw new ApiError(400, "Registration for this event has been closed.");
 
     if (includeSelf) await clearOldWaitlist(event.id, [user.id]);
     const [existing] = await db

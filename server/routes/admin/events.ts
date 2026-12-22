@@ -2,7 +2,8 @@ import { isBranchWide, loadUserPermissions } from "../../auth/permissions.js";
 import { accessForUser } from "../../lib/accessControl.js";
 import { Router } from "express";
 import { and, asc, desc, eq, ilike, inArray, isNull, ne, sql } from "drizzle-orm";
-import { getEventOptions, setEventOptions, type EventOptions } from "../../lib/eventOptions.js";
+import { getEventOptions, getEventOptionsMap, setEventOptions, type EventOptions } from "../../lib/eventOptions.js";
+import { logAudit } from "../../lib/audit.js";
 import { getEventActivity, setEventActivity } from "../../lib/ca2.js";
 import { getExtraSpeakers, parseExtraSpeakers, setExtraSpeakers, type ExtraSpeaker } from "../../lib/eventSpeakers.js";
 import { cleanSpeakerEmail, getSpeakerAccess, getSpeakerEmails, syncSpeakerAccess } from "../../lib/eventSpeakerAccess.js";
@@ -311,7 +312,9 @@ eventsAdminRouter.get("/", async (req: AuthedRequest, res, next) => {
       .from(events)
       .where(and(...conds));
 
-    res.json({ rows, total, page, pageSize });
+    // "Registration stopped" flag for the Stop / Reopen button.
+    const optsMap = await getEventOptionsMap(rows.map((r: any) => r.id)).catch(() => new Map());
+    res.json({ rows: rows.map((r: any) => ({ ...r, registration_closed: !!optsMap.get(r.id)?.registration_closed })), total, page, pageSize });
   } catch (err) { handleApiError(err, res, next); }
 });
 
@@ -851,6 +854,28 @@ eventsAdminRouter.get("/:id/series", async (req, res, next) => {
 // only via ?from=future). Body shape is the same as PATCH /:id — only
 // fields you include get updated. Useful for "rename the whole series"
 // or "change the venue from next week onwards".
+// ─── POST /api/admin/events/:id/registration { open: boolean } ───────────
+// Stop (or reopen) bookings for an event even when seats are left. People
+// already booked keep their seats; nobody new can book while it's stopped.
+eventsAdminRouter.post("/:id/registration", canEditEvents, async (req: AuthedRequest, res, next) => {
+  try {
+    const id = String(req.params.id);
+    const open = req.body?.open === true;
+    const [ev] = await db.select({ id: events.id, title: events.title, committee_id: events.committee_id })
+      .from(events).where(and(eq(events.id, id), isNull(events.deleted_at))).limit(1);
+    if (!ev) throw new ApiError(404, "Event not found");
+    await assertEventCommitteeScope(req.user!.id, [ev.committee_id]);
+    await setEventOptions(id, { registration_closed: !open });
+    await logAudit({
+      entity_type: "event", entity_id: id, action: open ? "registration_reopened" : "registration_stopped",
+      actor: { user_id: req.user!.id, ip: req.ip },
+      after: { registration_closed: !open },
+      note: `${open ? "Reopened" : "Stopped"} registration for "${ev.title}"`,
+    }).catch(() => {});
+    res.json({ ok: true, registration_closed: !open });
+  } catch (err) { handleApiError(err, res, next); }
+});
+
 eventsAdminRouter.patch("/:id/series", canEditEvents, async (req: AuthedRequest, res, next) => {
   try {
     const id = trim(req.params.id);
