@@ -49,6 +49,12 @@ export interface ReportSpec<Row> {
   sheetName?: string;
   /** Show a totals row at the bottom summing currency/number columns. */
   showTotals?: boolean;
+  /**
+   * Plain sheet: column headers in row 1 (bold), then the data. No title
+   * band, colours, borders, filters, frozen panes or totals row — easy to
+   * sort, copy and re-use.
+   */
+  plain?: boolean;
 }
 
 const IST_DATETIME = new Intl.DateTimeFormat("en-IN", {
@@ -101,6 +107,7 @@ export function addReportSheet<Row extends Record<string, unknown>>(
   wb: ExcelJS.Workbook,
   spec: ReportSpec<Row>,
 ): void {
+  if (spec.plain) { addPlainSheet(wb, spec); return; }
   const ws = wb.addWorksheet((spec.sheetName ?? "Report").slice(0, 31), {
     views: [{ state: "frozen", ySplit: spec.subtitle ? 4 : 3 }],
   });
@@ -223,6 +230,26 @@ export function addReportSheet<Row extends Record<string, unknown>>(
     to:   { row: headerRowIndex + spec.rows.length, column: colCount },
   };
 
+}
+
+function addPlainSheet<Row extends Record<string, unknown>>(wb: ExcelJS.Workbook, spec: ReportSpec<Row>): void {
+  const ws = wb.addWorksheet((spec.sheetName ?? "Report").slice(0, 31));
+  const header = ws.getRow(1);
+  spec.columns.forEach((col, i) => {
+    header.getCell(i + 1).value = col.header;
+    header.getCell(i + 1).font = { bold: true };
+    const c = ws.getColumn(i + 1);
+    c.width = col.width ?? defaultWidth(col.kind);
+    if (col.kind === "currency") c.numFmt = "0.00";
+    if (col.kind === "percent") c.numFmt = "0.0%";
+  });
+  spec.rows.forEach((row, r) => {
+    const excelRow = ws.getRow(r + 2);
+    spec.columns.forEach((col, i) => {
+      const v = formatValue(row[col.key], col.kind);
+      excelRow.getCell(i + 1).value = v === "—" ? "" : v;
+    });
+  });
 }
 
 /** 1 → A, 26 → Z, 27 → AA. */

@@ -68,33 +68,34 @@ const seatAmountSql = sql<number>`CASE WHEN ${payments.id} IS NULL THEN 0 ELSE C
 const userNameSql = surnameFirstSql(sql`${eventRegistrations.user_id}`);
 const bookedByNameSql = surnameFirstSql(sql`${eventRegistrations.booked_by_user_id}`);
 const collectedModeSql = sql<string | null>`(${payments.metadata} ->> 'collected_mode')`;
-const collectedRefSql = sql<string | null>`(${payments.metadata} ->> 'collected_reference')`;
+const collectedRefSql = sql<string | null>`upper(${payments.metadata} ->> 'collected_reference')`;
 // Firm details from the member's profile (firm_name / firm_gstin are raw
 // columns, see lib/memberFirm.ts). Falls back to firm details typed at
 // sign-up that are still waiting for the profile. (Never the ICAI member
 // list — only what the member entered.)
-const firmNameSql = sql<string | null>`COALESCE(
+// Shown in CAPITALS everywhere (page and downloads), whatever case was typed.
+const firmNameSql = sql<string | null>`upper(COALESCE(
   (SELECT NULLIF(btrim(mp.firm_name), '')
    FROM member_profiles mp WHERE mp.user_id = ${eventRegistrations.user_id} AND mp.deleted_at IS NULL LIMIT 1),
-  (SELECT NULLIF(btrim(f.firm_name), '') FROM member_firm_pending f WHERE f.email = lower(${users.email})))`;
-const firmGstinSql = sql<string | null>`COALESCE(
+  (SELECT NULLIF(btrim(f.firm_name), '') FROM member_firm_pending f WHERE f.email = lower(${users.email}))))`;
+const firmGstinSql = sql<string | null>`upper(COALESCE(
   (SELECT NULLIF(btrim(mp.firm_gstin), '') FROM member_profiles mp WHERE mp.user_id = ${eventRegistrations.user_id} AND mp.deleted_at IS NULL LIMIT 1),
-  (SELECT NULLIF(btrim(f.firm_gstin), '') FROM member_firm_pending f WHERE f.email = lower(${users.email})))`;
+  (SELECT NULLIF(btrim(f.firm_gstin), '') FROM member_firm_pending f WHERE f.email = lower(${users.email}))))`;
 // Membership no. to show: the linked one, else the one typed at sign-up.
 const mmbNoSql = sql<string | null>`COALESCE(${mrnSql}, NULLIF(btrim(${users.signup_mrn}), ''))`;
 // Transaction id: SabPaisa's id for online payments; the UTR / receipt no.
 // for payments collected at the venue or by UPI reference.
-const txnIdSql = sql<string | null>`COALESCE(NULLIF(${payments.sabpaisa_txn_id}, ''), NULLIF(${payments.metadata} ->> 'collected_reference', ''), NULLIF(${payments.upi_utr}, ''))`;
+const txnIdSql = sql<string | null>`upper(COALESCE(NULLIF(${payments.sabpaisa_txn_id}, ''), NULLIF(${payments.metadata} ->> 'collected_reference', ''), NULLIF(${payments.upi_utr}, '')))`;
 // Every detail column shared by the list and both downloads.
 const detailFields = {
   mmb_no:          mmbNoSql,
   firm_name:       firmNameSql,
   firm_gstin:      firmGstinSql,
   txn_id:          txnIdSql,
-  our_ref:         payments.client_txn_id,
-  pay_mode:        payments.sabpaisa_payment_mode,
-  bank_name:       payments.sabpaisa_bank_name,
-  bank_txn_id:     payments.sabpaisa_bank_txn_id,
+  our_ref:         sql<string | null>`upper(${payments.client_txn_id})`,
+  pay_mode:        sql<string | null>`upper(${payments.sabpaisa_payment_mode})`,
+  bank_name:       sql<string | null>`upper(${payments.sabpaisa_bank_name})`,
+  bank_txn_id:     sql<string | null>`upper(${payments.sabpaisa_bank_txn_id})`,
 };
 const COLLECT_MODE_LABEL: Record<string, string> = { cash: "Cash", upi: "UPI", bank: "Bank transfer", card: "Card", cheque: "Cheque" };
 const modeLabel = (m: unknown) => (m ? COLLECT_MODE_LABEL[String(m)] ?? String(m).toUpperCase() : "");
@@ -338,15 +339,16 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
       no_show: "No-show", cancelled: "Cancelled",
     };
     const csv = buildCsv(
-      ["Sr no", "Event", "Member name", "Mmb no", "Mobile no", "Regd date & time", "Payment status", "GST no", "Firm name",
+      ["Sr no", "Event", "Event date", "Member name", "Mmb no", "Mobile no", "Regd date & time", "Payment status", "GST no", "Firm name",
        "Registration amount (Rs)", "Trnx id", "Email id",
-       "Member / Non-member", "MRN check", "Event date", "Committee", "Venue", "Mode", "Status", "Paid at",
+       "Member / Non-member", "MRN check", "Committee", "Venue", "Mode", "Status", "Paid at",
        "Payment mode", "Bank", "Bank ref no", "Our booking ref", "Collected via", "UTR / Ref",
        "Booking total (Rs)", "Seats in booking", "Booked by", "Checked in at"],
       rows.map((r, i) => ({ ...r, n: i + 1 })),
       (r) => [
         r.n,
         r.event_title,
+        r.event_starts_at,
         r.user_name,
         r.mmb_no ?? "",
         r.user_phone ?? "",
@@ -359,7 +361,6 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         r.user_email,
         r.member_type === "member" ? "Member" : r.member_type === "non_member" ? "Non-member" : "",
         r.member_type === "member" && r.mrn_in_directory === false ? "Not in ICAI list — please verify" : "",
-        r.event_starts_at,
         r.event_committee_name,
         r.event_venue,
         r.event_mode,
@@ -473,6 +474,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
     if (q) parts.push(`Search: "${q}"`);
 
     await sendReport(res, {
+      plain: true,
       filename: `registrations-${new Date().toISOString().slice(0, 10)}`,
       title: "Event registrations",
       subtitle: parts.join(" · "),
@@ -482,6 +484,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         // The branch's format first…
         { header: "Sr no", key: "n", kind: "number", width: 6, skipTotal: true },
         { header: "Event", key: "event", kind: "text", width: 40 },
+        { header: "Event date", key: "event_date", kind: "datetime", width: 18 },
         { header: "Member name", key: "name", kind: "text", width: 28 },
         { header: "Mmb no", key: "mmb_no", kind: "text", width: 10 },
         { header: "Mobile no", key: "phone", kind: "text", width: 14 },
@@ -495,7 +498,6 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         // …then every other detail.
         { header: "Member / Non-member", key: "member", kind: "text", width: 14 },
         { header: "MRN check", key: "mrn_check", kind: "text", width: 22 },
-        { header: "Event date", key: "event_date", kind: "datetime", width: 18 },
         { header: "Committee", key: "committee", kind: "text", width: 24 },
         { header: "Venue", key: "venue", kind: "text", width: 24 },
         { header: "Mode", key: "mode", kind: "text", width: 10 },
@@ -797,6 +799,7 @@ registrationsAdminRouter.get("/event-summary.xlsx", async (req, res, next) => {
       `Refunded ${rs(e.refunded_paise)} · Due at venue ${rs(e.due_paise)}`,
     ].join("  |  ");
     await sendReport(res, {
+      plain: true,
       filename: `event-summary-${String(e.title).replace(/[^A-Za-z0-9]+/g, "-").slice(0, 40)}`,
       title: `${e.title} — bookings & GST`,
       subtitle,
@@ -846,6 +849,7 @@ registrationsAdminRouter.get("/events-report.xlsx", async (req, res, next) => {
 
     const sub = [from && `From ${from}`, to && `to ${to}`].filter(Boolean).join(" ") || "All events";
     await sendReport(res, {
+      plain: true,
       filename: `events-report-${new Date().toISOString().slice(0, 10)}`,
       title: "Events report — registrations, attendance & collections",
       subtitle: `${sub} · test accounts excluded · amounts include GST unless marked "taxable"`,

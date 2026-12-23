@@ -131,6 +131,7 @@ invoicesAdminRouter.get("/export.xlsx", async (req, res, next) => {
     });
     const from = trim(req.query.from), to = trim(req.query.to);
     await sendReport(res, {
+      plain: true,
       filename: `invoice-register-${new Date().toISOString().slice(0, 10)}`,
       title: "Invoice register — event registrations",
       subtitle: [from && `From ${from}`, to && `to ${to}`].filter(Boolean).join(" ") || "All invoices",
