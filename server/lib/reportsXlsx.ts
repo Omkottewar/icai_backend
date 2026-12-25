@@ -55,6 +55,8 @@ export interface ReportSpec<Row> {
    * sort, copy and re-use.
    */
   plain?: boolean;
+  /** Plain sheet only: a bold title line on top (then a blank row, then the headers). */
+  plainTitle?: string;
 }
 
 const IST_DATETIME = new Intl.DateTimeFormat("en-IN", {
@@ -234,7 +236,14 @@ export function addReportSheet<Row extends Record<string, unknown>>(
 
 function addPlainSheet<Row extends Record<string, unknown>>(wb: ExcelJS.Workbook, spec: ReportSpec<Row>): void {
   const ws = wb.addWorksheet((spec.sheetName ?? "Report").slice(0, 31));
-  const header = ws.getRow(1);
+  let top = 1;
+  if (spec.plainTitle) {
+    const t = ws.getCell("A1");
+    t.value = spec.plainTitle;
+    t.font = { bold: true, size: 14 };
+    top = 3;
+  }
+  const header = ws.getRow(top);
   spec.columns.forEach((col, i) => {
     header.getCell(i + 1).value = col.header;
     header.getCell(i + 1).font = { bold: true };
@@ -244,7 +253,7 @@ function addPlainSheet<Row extends Record<string, unknown>>(wb: ExcelJS.Workbook
     if (col.kind === "percent") c.numFmt = "0.0%";
   });
   spec.rows.forEach((row, r) => {
-    const excelRow = ws.getRow(r + 2);
+    const excelRow = ws.getRow(r + top + 1);
     spec.columns.forEach((col, i) => {
       const v = formatValue(row[col.key], col.kind);
       excelRow.getCell(i + 1).value = v === "—" ? "" : v;

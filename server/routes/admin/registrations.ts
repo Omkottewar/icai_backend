@@ -64,6 +64,22 @@ const seatAmountSql = sql<number>`CASE WHEN ${payments.id} IS NULL THEN 0 ELSE C
   NULLIF(${payments.metadata} ->> 'per_seat_paise', '')::numeric::int,
   ${payments.amount_paise} / GREATEST(1, ${bookingSeatsSql})
 ) END`;
+// GST included in one seat's amount: the booking's GST (saved at payment)
+// shared out by seat, else worked back from the event's GST rate.
+const seatGstSql = sql<number>`CASE WHEN ${payments.id} IS NULL THEN 0
+  WHEN NULLIF(${payments.metadata} ->> 'gst_paise', '') IS NOT NULL AND ${payments.amount_paise} > 0
+    THEN round((${payments.metadata} ->> 'gst_paise')::numeric * (${seatAmountSql}) / ${payments.amount_paise})::int
+  WHEN ${events.gst_applicable} AND ${events.gst_percent} > 0
+    THEN ((${seatAmountSql}) - round((${seatAmountSql}) * 100.0 / (100 + ${events.gst_percent})))::int
+  ELSE 0 END`;
+// Event name with its date, e.g. "Seminar on GST (23 Dec 2026)".
+const eventWithDate = (title: unknown, startsAt: unknown) => {
+  const t = String(title ?? "");
+  if (!startsAt) return t;
+  const d = new Intl.DateTimeFormat("en-IN", { timeZone: "Asia/Kolkata", day: "2-digit", month: "short", year: "numeric" })
+    .format(new Date(startsAt as any));
+  return t ? `${t} (${d})` : d;
+};
 // Names on this page: "Surname First Middle", no "CA" in front.
 const userNameSql = surnameFirstSql(sql`${eventRegistrations.user_id}`);
 const bookedByNameSql = surnameFirstSql(sql`${eventRegistrations.booked_by_user_id}`);
@@ -318,6 +334,7 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         payment_state:        paymentStateSql,
         paid_at:              paidAtSql,
         seat_amount_paise:    seatAmountSql,
+        seat_gst_paise:       seatGstSql,
         booked_by_name:       bookedByNameSql,
         collected_mode:       collectedModeSql,
         collected_ref:        collectedRefSql,
@@ -339,24 +356,25 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
       no_show: "No-show", cancelled: "Cancelled",
     };
     const csv = buildCsv(
-      ["Sr no", "Event", "Event date", "Member name", "Mmb no", "Mobile no", "Regd date & time", "Payment status", "GST no", "Firm name",
-       "Registration amount (Rs)", "Trnx id", "Email id",
-       "Member / Non-member", "MRN check", "Committee", "Venue", "Mode", "Status", "Paid at",
-       "Payment mode", "Bank", "Bank ref no", "Our booking ref", "Collected via", "UTR / Ref",
+      ["Sr no", "Event", "Member name", "Mmb no", "Mobile no", "Regd date & time", "Payment status", "Payment mode", "Paid at",
+       "GST no", "Firm name", "Registration amount (Rs)", "GST amount (Rs)", "Trnx id", "Email id",
+       "Member / Non-member", "MRN check", "Committee", "Venue", "Mode", "Status", "Bank", "Bank ref no", "Our booking ref", "Collected via", "UTR / Ref",
        "Booking total (Rs)", "Seats in booking", "Booked by", "Checked in at"],
       rows.map((r, i) => ({ ...r, n: i + 1 })),
       (r) => [
         r.n,
-        r.event_title,
-        r.event_starts_at,
+        eventWithDate(r.event_title, r.event_starts_at),
         r.user_name,
         r.mmb_no ?? "",
         r.user_phone ?? "",
         r.registered_at,
         PAYMENT_LABEL[r.payment_state] ?? r.payment_state,
+        r.pay_mode || modeLabel(r.collected_mode).toUpperCase(),
+        r.paid_at ?? "",
         r.firm_gstin ?? "",
         r.firm_name ?? "",
         r.seat_amount_paise ? (Number(r.seat_amount_paise) / 100).toFixed(2) : "",
+        r.seat_gst_paise ? (Number(r.seat_gst_paise) / 100).toFixed(2) : "",
         r.txn_id ?? "",
         r.user_email,
         r.member_type === "member" ? "Member" : r.member_type === "non_member" ? "Non-member" : "",
@@ -365,8 +383,6 @@ registrationsAdminRouter.get("/export.csv", async (req, res, next) => {
         r.event_venue,
         r.event_mode,
         STATUS_LABEL[String(r.status)] ?? r.status,
-        r.paid_at ?? "",
-        r.pay_mode ?? "",
         r.bank_name ?? "",
         r.bank_txn_id ?? "",
         r.our_ref ?? "",
@@ -409,6 +425,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         payment_state:        paymentStateSql,
         paid_at:              paidAtSql,
         seat_amount_paise:    seatAmountSql,
+        seat_gst_paise:       seatGstSql,
         collected_mode:       collectedModeSql,
         collected_ref:        collectedRefSql,
         booked_by_name:       bookedByNameSql,
@@ -439,13 +456,15 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
       member: r.member_type === "member" ? "Member" : r.member_type === "non_member" ? "Non-member" : "",
       mrn: r.mrn ?? "",
       mrn_check: r.member_type === "member" && r.mrn_in_directory === false ? "Not in ICAI list — verify" : "",
-      event: r.event_title ?? "",
-      event_date: r.event_starts_at,
+      event: eventWithDate(r.event_title, r.event_starts_at),
+      event_title: r.event_title ?? "",
+      event_starts_at: r.event_starts_at,
       committee: r.event_committee_name ?? "",
       status: STATUS_LABEL[String(r.status)] ?? String(r.status ?? ""),
       payment: PAYMENT_LABEL[r.payment_state] ?? r.payment_state ?? "",
       paid_at: r.paid_at,
       amount: r.seat_amount_paise ? Number(r.seat_amount_paise) : null,
+      gst_amount: r.seat_amount_paise ? Number(r.seat_gst_paise ?? 0) : null,
       collected_via: modeLabel(r.collected_mode),
       collected_ref: r.collected_ref ?? "",
       booked_by: r.booked_by_name ?? "",
@@ -456,7 +475,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
       firm_gstin: r.firm_gstin ?? "",
       txn_id: r.txn_id ?? "",
       our_ref: r.our_ref ?? "",
-      pay_mode: r.pay_mode ?? "",
+      pay_mode: r.pay_mode || modeLabel(r.collected_mode).toUpperCase(),
       bank_name: r.bank_name ?? "",
       bank_txn_id: r.bank_txn_id ?? "",
       venue: r.event_venue ?? "",
@@ -467,6 +486,8 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
 
     // Sub-title: which event(s) and filters this file covers.
     const titles = Array.from(new Set(rows.map((r) => r.event).filter(Boolean)));
+    // One event: a title line on top with its name and date.
+    const sheetTitle = titles.length === 1 ? titles[0] : undefined;
     const parts: string[] = [titles.length === 1 ? titles[0] : `${titles.length} events`];
     const statusQ = trim(req.query.status); const payQ = trim(req.query.payment); const q = trim(req.query.q);
     if (statusQ) parts.push(`Status: ${STATUS_LABEL[statusQ] ?? statusQ}`);
@@ -475,6 +496,7 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
 
     await sendReport(res, {
       plain: true,
+      plainTitle: sheetTitle,
       filename: `registrations-${new Date().toISOString().slice(0, 10)}`,
       title: "Event registrations",
       subtitle: parts.join(" · "),
@@ -483,16 +505,18 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
       columns: [
         // The branch's format first…
         { header: "Sr no", key: "n", kind: "number", width: 6, skipTotal: true },
-        { header: "Event", key: "event", kind: "text", width: 40 },
-        { header: "Event date", key: "event_date", kind: "datetime", width: 18 },
+        { header: "Event", key: "event", kind: "text", width: 48 },
         { header: "Member name", key: "name", kind: "text", width: 28 },
         { header: "Mmb no", key: "mmb_no", kind: "text", width: 10 },
         { header: "Mobile no", key: "phone", kind: "text", width: 14 },
         { header: "Regd date & time", key: "registered_at", kind: "datetime", width: 18 },
         { header: "Payment status", key: "payment", kind: "text", width: 20 },
+        { header: "Payment mode", key: "pay_mode", kind: "text", width: 14 },
+        { header: "Paid at", key: "paid_at", kind: "datetime", width: 18 },
         { header: "GST no", key: "firm_gstin", kind: "text", width: 18 },
         { header: "Firm name", key: "firm_name", kind: "text", width: 28 },
         { header: "Registration amount", key: "amount", kind: "currency", width: 14 },
+        { header: "GST amount", key: "gst_amount", kind: "currency", width: 12 },
         { header: "Trnx id", key: "txn_id", kind: "text", width: 22 },
         { header: "Email id", key: "email", kind: "text", width: 30 },
         // …then every other detail.
@@ -502,8 +526,6 @@ registrationsAdminRouter.get("/export.xlsx", async (req, res, next) => {
         { header: "Venue", key: "venue", kind: "text", width: 24 },
         { header: "Mode", key: "mode", kind: "text", width: 10 },
         { header: "Status", key: "status", kind: "text", width: 12 },
-        { header: "Paid at", key: "paid_at", kind: "datetime", width: 18 },
-        { header: "Payment mode", key: "pay_mode", kind: "text", width: 14 },
         { header: "Bank", key: "bank_name", kind: "text", width: 18 },
         { header: "Bank ref no", key: "bank_txn_id", kind: "text", width: 22 },
         { header: "Our booking ref", key: "our_ref", kind: "text", width: 22 },
